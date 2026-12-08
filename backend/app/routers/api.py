@@ -22,7 +22,8 @@ from ..services.auto_reply_importer import (
     parse_auto_reply_rules_file,
 )
 from ..services.lead_intake import classify_lead_message
-from ..services.s2s import S2SError, find_uncompetitive, google_csv_url, mark_competitive, read_table, sheet_ref
+from starlette.concurrency import run_in_threadpool
+from ..services.s2s import S2SError, find_uncompetitive, google_csv_url, mark_competitive, read_sheet, read_table, sheet_ref
 from zoneinfo import ZoneInfo
 from ..services.google_services import service_account_email, sync_sheet_rows, update_sheet_status, upload_drive_file
 
@@ -1247,16 +1248,24 @@ async def s2s_preview(sheet_url: str = Form(""), file: UploadFile | None = File(
     """Read the S2S sheet (public Google Sheets link or uploaded CSV/XLSX), group Uncompetitive SKUs by shop."""
     try:
         if file is not None and file.filename:
-            content = await file.read(MAX_IMPORT_FILE_BYTES + 1); filename = file.filename
+            table = read_table(file.filename, await file.read(MAX_IMPORT_FILE_BYTES + 1))
+        elif sheet_url.strip() and (robot := service_account_email()):
+            sheet_ref(sheet_url)  # reject non-Google links before calling the API
+            try:
+                table = await run_in_threadpool(read_sheet, sheet_url)
+            except S2SError:
+                raise
+            except Exception as error:  # googleapiclient HttpError, network
+                raise S2SError(f"Không đọc được Sheet: chia sẻ Sheet quyền Người chỉnh sửa cho {robot}. ({str(error)[:160]})") from error
         elif sheet_url.strip():
             async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
                 response = await client.get(google_csv_url(sheet_url))
             if response.status_code != 200:
                 raise S2SError("Không tải được Sheet: hãy chia sẻ ở chế độ 'Bất kỳ ai có đường liên kết đều xem được', hoặc tải file lên.")
-            content, filename = response.content, "sheet.csv"
+            table = read_table("sheet.csv", response.content)
         else:
             raise S2SError("Dán link Google Sheet hoặc chọn file CSV/XLSX.")
-        shops, warnings, total = find_uncompetitive(read_table(filename, content))
+        shops, warnings, total = find_uncompetitive(table)
     except S2SError as error:
         raise HTTPException(400, str(error)) from error
     except httpx.RequestError as error:

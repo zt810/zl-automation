@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.main import app, reminder_sweep, initialize_system_data
 from app.database import Base, engine, SessionLocal
 from app.models import Account, CAM, Group, Shop, Outbox
-from app.services.s2s import google_csv_url, find_uncompetitive, read_table, S2SError, mark_competitive
+from app.services.s2s import google_csv_url, find_uncompetitive, read_table, S2SError, mark_competitive, read_sheet
 import app.routers.api as api_module
 
 # Layout of the client's sheet: banner rows, header on row 3, prices with thousands separators.
@@ -67,6 +67,8 @@ class Fake:
     def values(self): return self
     def execute(self): return self.result
     def get(self, **kw):
+        if "range" in kw:  # values().get: whole tab, as the API returns it
+            self.result = {"values": self.grid}; return self
         self.result = {"sheets": [{"properties": {"sheetId": 0, "title": "Tab 1"}}, {"properties": {"sheetId": 77, "title": TAB}}]}; return self
     def batchGet(self, ranges, **kw):
         assert all(r.startswith("'S2S ''T12'''!") for r in ranges), ranges
@@ -88,6 +90,8 @@ assert r.status_code == 200, r.text
 assert fake.updates == [{"range": "'S2S ''T12'''!G5", "values": [["Competitive"]]}], fake.updates
 s = SessionLocal(); note = s.query(ActivityLog).filter(ActivityLog.event_type == "s2s.sheet_updated").one().message; s.close()
 assert "1 SKU" in note and "dòng 4" in note and "công thức" in note, note
+# Reading through the service account gives the same rows and row numbers as the CSV.
+assert find_uncompetitive(read_sheet(SHEET, service=Fake(list(csv.reader(io.StringIO(CSV.decode("utf-8"))))))) == find_uncompetitive(read_table("s.csv", CSV))
 # A row that moved (another SKU sits there now) is skipped.
 grid[6][1] = "Sản phẩm khác"
 written, skipped = real(SHEET, 6, 1, [{"item": "Clearpro Plus", "row": 7}], service=Fake(grid))

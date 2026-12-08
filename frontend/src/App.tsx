@@ -645,7 +645,7 @@ function S2SPage({ groups, onRefresh, notify, openTasks }: {
     };
     return <div className="space-y-4">
     <div className="panel p-5">
-      <SectionHeading title="1. Nguồn dữ liệu S2S" subtitle="Dán link Google Sheet (chia sẻ: Bất kỳ ai có đường liên kết đều xem được) hoặc tải file CSV/XLSX. Hệ thống tự tìm cột Price comp status và lọc SKU Uncompetitive."/>
+      <SectionHeading title="1. Nguồn dữ liệu S2S" subtitle="Dán link Google Sheet (chia sẻ cho email service account của hệ thống, hoặc Bất kỳ ai có đường liên kết) hoặc tải file CSV/XLSX. Hệ thống tự tìm cột Price comp status và lọc SKU Uncompetitive."/>
       <div className="grid gap-3 md:grid-cols-[1fr_auto_auto] md:items-end">
         <div><label className="form-label">Link Google Sheet (tab chứa dữ liệu SKU)</label><input className="field" placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=..." value={sheetUrl} onChange={e => { setSheetUrl(e.target.value); setFile(null); }}/></div>
         <div><label className="form-label">Hoặc file</label><input type="file" accept=".csv,.xlsx" className="field" onChange={e => { setFile(e.target.files?.[0] ?? null); }}/></div>

@@ -133,20 +133,37 @@ def _column_letter(index: int) -> str:
     return letters
 
 
-def mark_competitive(sheet_url: str, status_col: int, item_col: int | None, items: list[dict[str, Any]], service=None) -> tuple[int, list[str]]:
-    """Write "Competitive" into the status cell of each SKU row (service account needs Editor access).
-    A row is skipped when it no longer holds that Uncompetitive SKU (rows moved since the sheet was
-    read) or when the status cell is a formula, so the operator's sheet is never overwritten blindly."""
-    if service is None:
-        from googleapiclient.discovery import build
-        from .google_services import _credentials
-        service = build("sheets", "v4", credentials=_credentials(), cache_discovery=False)
+def _sheets_service():
+    from googleapiclient.discovery import build
+    from .google_services import _credentials
+    return build("sheets", "v4", credentials=_credentials(), cache_discovery=False)
+
+
+def _tab(service, sheet_url: str) -> tuple[str, str]:
+    """(spreadsheet id, quoted tab name for A1 ranges) of the tab the link points to (first tab without gid)."""
     sheet_id, gid = sheet_ref(sheet_url)
     tabs = service.spreadsheets().get(spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)").execute()["sheets"]
     tab = next((t["properties"]["title"] for t in tabs if gid in ("", str(t["properties"]["sheetId"]))), None)
     if tab is None:
         raise S2SError(f"Không thấy tab gid={gid} trong Google Sheet.")
-    prefix = "'" + tab.replace("'", "''") + "'!"
+    return sheet_id, "'" + tab.replace("'", "''") + "'"
+
+
+def read_sheet(sheet_url: str, service=None) -> list[list[Any]]:
+    """Read the tab through the service account, so the sheet only has to be shared with it."""
+    service = service or _sheets_service()
+    sheet_id, tab = _tab(service, sheet_url)
+    rows = service.spreadsheets().values().get(spreadsheetId=sheet_id, range=f"{tab}!A1:ZZ{MAX_ROWS}", valueRenderOption="UNFORMATTED_VALUE").execute().get("values", [])
+    return rows
+
+
+def mark_competitive(sheet_url: str, status_col: int, item_col: int | None, items: list[dict[str, Any]], service=None) -> tuple[int, list[str]]:
+    """Write "Competitive" into the status cell of each SKU row (service account needs Editor access).
+    A row is skipped when it no longer holds that Uncompetitive SKU (rows moved since the sheet was
+    read) or when the status cell is a formula, so the operator's sheet is never overwritten blindly."""
+    service = service or _sheets_service()
+    sheet_id, tab = _tab(service, sheet_url)
+    prefix = tab + "!"
     items = [item for item in items if item.get("row")]
     if not items:
         return 0, []
