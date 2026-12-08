@@ -924,6 +924,16 @@ function TaskDetailDrawer({ task, onClose, onUpdated, notify }: {
     finally {
         setBusy(false);
     } };
+    const complete = async () => { setBusy(true); try {
+        await api.patch(`/tasks/${task.id}`, { status: "completed" });
+        onUpdated();
+    }
+    catch (err) {
+        notify((err as Error).message, "error");
+    }
+    finally {
+        setBusy(false);
+    } };
     const upload = async (file?: File) => { if (!file)
         return; const data = new FormData(); data.append("file", file); setBusy(true); try {
         await api.post(`/tasks/${task.id}/evidence`, data);
@@ -1025,6 +1035,7 @@ function TaskDetailDrawer({ task, onClose, onUpdated, notify }: {
               <p className="break-all text-[10px] text-slate-400">{task.evidence_path}</p>{task.evidence_drive_url && <a className="inline-flex items-center gap-1 text-xs text-blue-600" href={task.evidence_drive_url} target="_blank" rel="noreferrer">Mở trong Google Drive <ExternalLink size={12}/>
                 </a>}</div> : <div className="mt-4 rounded-lg border border-dashed border-slate-200 py-6 text-center text-xs text-slate-400">
               <FileImage size={22} className="mx-auto mb-2 opacity-50"/>Chưa tải ảnh minh chứng</div>}</div>
+        {!["completed", "cancelled", "failed"].includes(task.status) && <button className="btn-primary w-full justify-center" disabled={busy} onClick={() => void complete()}><CheckCircle2 size={14}/> Đánh dấu hoàn thành</button>}
         <div className="rounded-xl bg-slate-50 p-4">
           <h4 className="text-xs font-bold text-slate-700">Ghi chú vận hành</h4>
           <p className="mt-2 text-xs leading-5 text-slate-500">Khi shop báo đã sửa, task chỉ được chuyển sang “Cần xác minh”. KAM cần kiểm tra lại thực tế và ảnh minh chứng trước khi đánh dấu hoàn thành.</p>
