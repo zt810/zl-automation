@@ -7,13 +7,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, text, DateTime, JSON
 from .config import settings
 from .database import Base, engine, SessionLocal
 from .models import Account, CAM, Group, Shop, Task, TaskIntake, Conversation, Message, Outbox, ActivityLog, Setting
 from .routers.api import router
 from .services.logging import log
-from .task_registry import load_plugins
+from .task_registry import load_plugins, get_task_type
 
 app = FastAPI(title=settings.app_name, version="0.1.0", description="Local-first Zalo operations control plane")
 app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -94,6 +94,17 @@ def remove_legacy_demo_data(db: Session):
 
 
 def initialize_system_data(db: Session):
+    # Lightweight SQLite-compatible migrations for new optional metadata columns.
+    inspector = inspect(engine)
+    if "groups" in inspector.get_table_names() and "member_ids" not in {c["name"] for c in inspector.get_columns("groups")}:
+        json_type = str(JSON().compile(dialect=engine.dialect))
+        with engine.begin() as conn: conn.execute(text(f"ALTER TABLE groups ADD COLUMN member_ids {json_type}"))
+    if "task_intakes" in inspector.get_table_names() and "suggested_deadline" not in {c["name"] for c in inspector.get_columns("task_intakes")}:
+        datetime_type = str(DateTime(timezone=True).compile(dialect=engine.dialect))
+        with engine.begin() as conn: conn.execute(text(f"ALTER TABLE task_intakes ADD COLUMN suggested_deadline {datetime_type}"))
+    if "outbox" in inspector.get_table_names() and "purpose" not in {c["name"] for c in inspector.get_columns("outbox")}:
+        string_type = "VARCHAR(40)"
+        with engine.begin() as conn: conn.execute(text(f"ALTER TABLE outbox ADD COLUMN purpose {string_type} NOT NULL DEFAULT 'task'"))
     remove_legacy_demo_data(db)
     for kam_id, name in FIXED_KAMS:
         kam = db.get(CAM, kam_id)
@@ -101,8 +112,15 @@ def initialize_system_data(db: Session):
             db.add(CAM(id=kam_id, name=name, account_id=None, max_groups=50, is_active=True, notes=""))
         else:
             kam.name = name
-    if not db.get(Setting, "auto_send_reminders"):
-        db.add(Setting(key="auto_send_reminders", value="true" if settings.auto_send_reminders else "false"))
+    defaults = {
+        "auto_send_reminders": "true" if settings.auto_send_reminders else "false",
+        "min_send_interval_ms": "12000",
+        "reminder_first_hours_before": "24",
+        "reminder_second_hours_before": "2",
+        "overdue_reminder_hours_after": "23",
+    }
+    for key, value in defaults.items():
+        if not db.get(Setting, key): db.add(Setting(key=key, value=value))
 
     # Remove the former built-in canned reply rules, but retain operator-authored rules.
     rules_setting = db.get(Setting, "auto_reply_rules")
@@ -145,128 +163,168 @@ def initialize_system_data(db: Session):
     db.commit()
 
 
+def _queue_task_message(db: Session, task: Task, now: datetime, *, reminder_key: str | None = None, auto_send: bool = False, schedule_index: int | None = None):
+    details = dict(task.details or {})
+    group_ids = details.get("group_ids") or ([task.group_id] if task.group_id else [])
+    group_ids = list(dict.fromkeys(str(x) for x in group_ids if x))
+    if not group_ids: return 0
+    shop = db.get(Shop, task.shop_id) if task.shop_id else None
+    context = dict(details); context.update({"task_title": task.title, "shop_name": shop.name if shop else "shop"})
+    if reminder_key == "overdue":
+        content = f"Chào shop, nhiệm vụ '{task.title}' đã quá hạn. Hạn xử lý: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}. Shop vui lòng cập nhật tiến độ sớm giúp mình nhé."
+    elif reminder_key == "repeat":
+        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Hạn xử lý: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}. Shop vui lòng cập nhật tiến độ giúp mình nhé."
+    elif reminder_key:
+        label = "còn khoảng 2 giờ" if reminder_key.endswith("second") else "sắp đến hạn"
+        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Nhiệm vụ {label} (hạn: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}). Shop vui lòng cập nhật tiến độ giúp mình nhé."
+    else:
+        definition = get_task_type(task.task_type)
+        content = definition.build_shop_message(context) if definition.build_shop_message else f"Chào shop, bên mình cần hỗ trợ xử lý nhiệm vụ: {task.title}. {task.description}".strip()
+    created = 0
+    for group_id in group_ids:
+        group = db.get(Group, group_id)
+        account = db.get(Account, group.account_id) if group and group.account_id else None
+        kam = db.get(CAM, group.cam_id) if group and group.cam_id else None
+        if not group or not group.is_active or group.is_lead_source or not group.external_id or group.external_id.startswith("DEMO-") or not account or account.status != "connected" or not kam or not kam.is_active:
+            continue
+        purpose = (
+            "task_initial" if schedule_index == 0
+            else f"task_repeat_{schedule_index:03d}" if schedule_index is not None
+            else f"reminder_{reminder_key}" if reminder_key
+            else "task_initial"
+        )
+        duplicate_query = db.query(Outbox).filter(
+            Outbox.task_id == task.id,
+            Outbox.account_id == account.id,
+            Outbox.thread_id == group.external_id,
+            Outbox.purpose == purpose,
+        )
+        if duplicate_query.filter(Outbox.state.in_(["pending", "approved", "processing", "sent", "unknown"])).first(): continue
+        db.add(Outbox(id=str(uuid.uuid4()), request_id=str(uuid.uuid4()), account_id=account.id, thread_id=group.external_id,
+            thread_type="group", content=content, task_id=task.id, purpose=purpose, state="approved" if auto_send else "pending"))
+        created += 1
+    if created and not reminder_key and task.status == "new": task.status = "queued"
+    return created
+
+
 def reminder_sweep():
     db = SessionLocal()
     try:
         now = datetime.now(timezone.utc)
         stale_cutoff = now - timedelta(minutes=5)
-        stale_items = db.query(Outbox).filter(
-            Outbox.state == "processing", Outbox.created_at < stale_cutoff
-        ).all()
-        for stale in stale_items:
-            stale.state = "unknown"
-            stale.last_error = "Gateway stopped or timed out while processing. Inspect the Zalo conversation before creating a replacement message."
-            stale.processed_at = now
+        for stale in db.query(Outbox).filter(Outbox.state == "processing", Outbox.created_at < stale_cutoff).all():
+            stale.state = "unknown"; stale.last_error = "Gateway stopped or timed out while processing. Inspect the Zalo conversation before creating a replacement message."; stale.processed_at = now
             log(db, "outbox.stale_unknown", f"Outbox {stale.id} chuyển UNKNOWN do xử lý bị gián đoạn.", "warning", "outbox", stale.id)
-
-        tasks = db.query(Task).filter(
-            Task.deadline.is_not(None),
-            Task.status.notin_(["completed", "cancelled", "failed"])
-        ).all()
         auto_row = db.get(Setting, "auto_send_reminders")
         auto_send = auto_row.value == "true" if auto_row else settings.auto_send_reminders
-
+        first_h = int((db.get(Setting, "reminder_first_hours_before").value if db.get(Setting, "reminder_first_hours_before") else "24") or "24")
+        second_h = int((db.get(Setting, "reminder_second_hours_before").value if db.get(Setting, "reminder_second_hours_before") else "2") or "2")
+        overdue_h = int((db.get(Setting, "overdue_reminder_hours_after").value if db.get(Setting, "overdue_reminder_hours_after") else "23") or "23")
+        tasks = db.query(Task).filter(Task.status.notin_(["completed", "cancelled", "failed"])).all()
         for task in tasks:
+            details = dict(task.details or {})
             deadline = task.deadline
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=timezone.utc)
-
-            # Hard stop: 24 hours after deadline, cancel the task and every
-            # queued message that has not entered processing.
-            if now >= deadline + timedelta(hours=24):
-                old_status = task.status
-                task.status = "cancelled"
-                cancelled_count = db.query(Outbox).filter(
-                    Outbox.task_id == task.id,
-                    Outbox.state.in_(["pending", "approved", "failed"])
-                ).update(
-                    {
-                        Outbox.state: "cancelled",
-                        Outbox.last_error: "Nhiệm vụ tự động hủy sau 24 giờ kể từ deadline; tin nhắn chưa gửi đã bị hủy."
-                    },
-                    synchronize_session=False
-                )
-                log(
-                    db, "task.auto_cancelled",
-                    f"Nhiệm vụ '{task.title}' tự động hủy sau 24 giờ quá deadline (trạng thái trước đó: {old_status}). Đã hủy {cancelled_count} tin nhắn chưa gửi.",
-                    "warning", "task", task.id
-                )
+            if deadline and deadline.tzinfo is None: deadline = deadline.replace(tzinfo=timezone.utc)
+            if task.status in {"completed", "cancelled", "failed"}:
+                db.query(Outbox).filter(Outbox.task_id == task.id, Outbox.state.in_(["pending", "approved", "failed"])).update(
+                    {Outbox.state: "cancelled", Outbox.last_error: "Nhiệm vụ đã kết thúc; tin nhắn chưa gửi đã bị hủy."}, synchronize_session=False)
                 continue
-
-            reminder_type = None
-            if deadline < now:
-                if task.status != "overdue":
-                    task.status = "overdue"
-                reminder_type = "reminder.overdue"
-            elif deadline - now <= timedelta(hours=settings.reminder_hours_before):
-                reminder_type = "reminder.due_soon"
-
-            if not reminder_type:
+            if deadline and now >= deadline + timedelta(hours=24):
+                previous = task.status; task.status = "cancelled"
+                cancelled = db.query(Outbox).filter(Outbox.task_id == task.id, Outbox.state.in_(["pending", "approved", "failed"])).update(
+                    {Outbox.state: "cancelled", Outbox.last_error: "Nhiệm vụ tự động hủy sau 24 giờ kể từ deadline."}, synchronize_session=False)
+                log(db, "task.auto_cancelled", f"Nhiệm vụ '{task.title}' tự động hủy sau 24 giờ quá deadline. Đã hủy {cancelled} tin chưa gửi.", "warning", "task", task.id)
                 continue
-
-            details = task.details or {}
-            group_ids = details.get("group_ids", []) if isinstance(details, dict) else []
-            if not isinstance(group_ids, list) or not group_ids:
-                group_ids = [task.group_id] if task.group_id else []
-            group_ids = list(dict.fromkeys(str(value) for value in group_ids if value))
-            if not group_ids:
+            # Per-task message schedule: total count includes the first request.
+            # Each occurrence enters Outbox only when its own due time arrives.
+            if "message_count" in details:
+                send_at_raw = details.get("send_at")
+                try: send_at = datetime.fromisoformat(send_at_raw) if send_at_raw else task.created_at
+                except (TypeError, ValueError): send_at = task.created_at
+                if send_at.tzinfo is None: send_at = send_at.replace(tzinfo=timezone.utc)
+                message_count = max(1, min(10000, int(details.get("message_count") or 1)))
+                interval_seconds = max(5, min(2592000, int(details.get("message_interval_seconds") or 86400)))
+                next_index = max(0, int(details.get("message_schedule_next_index") or 0))
+                while next_index < message_count:
+                    due_at = send_at + timedelta(seconds=next_index * interval_seconds)
+                    last_queued_raw = details.get("message_schedule_last_queued_at")
+                    try:
+                        last_queued_at = datetime.fromisoformat(last_queued_raw) if last_queued_raw else None
+                    except (TypeError, ValueError):
+                        last_queued_at = None
+                    if last_queued_at and last_queued_at.tzinfo is None:
+                        last_queued_at = last_queued_at.replace(tzinfo=timezone.utc)
+                    if last_queued_at:
+                        due_at = max(due_at, last_queued_at + timedelta(seconds=interval_seconds))
+                    if deadline and due_at > deadline:
+                        details["message_schedule_next_index"] = message_count
+                        details["message_schedule_finished"] = True
+                        break
+                    if now < due_at:
+                        break
+                    reminder_key = None if next_index == 0 else "repeat"
+                    created = _queue_task_message(
+                        db, task, now, reminder_key=reminder_key,
+                        auto_send=(auto_send if next_index > 0 else False),
+                        schedule_index=next_index
+                    )
+                    details["message_schedule_last_queued_at"] = now.isoformat()
+                    details["message_schedule_next_index"] = next_index + 1
+                    details[f"message_{next_index + 1}_queued_at"] = now.isoformat()
+                    details[f"message_{next_index + 1}_outbox_count"] = created
+                    if next_index == 0:
+                        details["initial_message_queued"] = True
+                        details["initial_message_queued_at"] = now.isoformat()
+                    log(
+                        db, "task.scheduled_message_queued",
+                        f"Đã đưa tin {next_index + 1}/{message_count} của '{task.title}' vào hàng duyệt ({created} nhóm).",
+                        entity_type="task", entity_id=task.id
+                    )
+                    next_index += 1
+                task.details = details
+            else:
+                # Backward compatibility for tasks created before per-task schedules.
+                if not details.get("initial_message_queued"):
+                    send_at_raw = details.get("send_at")
+                    try: send_at = datetime.fromisoformat(send_at_raw) if send_at_raw else task.created_at
+                    except (TypeError, ValueError): send_at = task.created_at
+                    if send_at.tzinfo is None: send_at = send_at.replace(tzinfo=timezone.utc)
+                    if now >= send_at and (deadline is None or now <= deadline):
+                        created = _queue_task_message(db, task, now, auto_send=False)
+                        if created:
+                            details["initial_message_queued"] = True
+                            details["initial_message_queued_at"] = now.isoformat()
+                            details["initial_message_count"] = created
+                            task.details = details
+                            log(db, "task.initial_message_queued", f"Đã đưa {created} tin yêu cầu của '{task.title}' vào hàng chờ duyệt.", entity_type="task", entity_id=task.id)
+            if deadline is None:
+                task.details = details
                 continue
-
-            label = "đã quá hạn" if reminder_type.endswith("overdue") else "sắp đến hạn"
-            content = (
-                f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. "
-                f"Nhiệm vụ {label} (hạn: {deadline.astimezone().strftime('%d/%m/%Y %H:%M')}). "
-                "Shop vui lòng cập nhật tiến độ giúp mình nhé."
-            )
-            created_count = 0
-            for group_id in group_ids:
-                group = db.get(Group, group_id)
-                account = db.get(Account, group.account_id) if group and group.account_id else None
-                cam = db.get(CAM, group.cam_id) if group and group.cam_id else None
-                if (
-                    not group or not group.is_active or not group.external_id
-                    or group.external_id.startswith("DEMO-")
-                    or not account or account.status != "connected"
-                    or not cam or not cam.is_active
-                ):
-                    continue
-
-                recent_outbox = db.query(Outbox).filter(
-                    Outbox.task_id == task.id,
-                    Outbox.account_id == account.id,
-                    Outbox.thread_id == group.external_id,
-                    Outbox.created_at >= now - timedelta(hours=20)
-                ).first()
-                if recent_outbox:
-                    continue
-
-                safe_auto_send = bool(auto_send and group.account_id == account.id)
-                item = Outbox(
-                    id=str(uuid.uuid4()), request_id=str(uuid.uuid4()),
-                    account_id=account.id, thread_id=group.external_id,
-                    thread_type="group", content=content, task_id=task.id,
-                    state="approved" if safe_auto_send else "pending"
-                )
-                db.add(item)
-                created_count += 1
-
-            if created_count:
-                note = "tự động duyệt" if auto_send else "chờ duyệt"
-                log(
-                    db, reminder_type,
-                    f"Đã tạo {created_count} tin nhắc cho task '{task.title}' ({note}).",
-                    entity_type="task", entity_id=task.id
-                )
+            # Legacy fixed reminders remain only for tasks created before custom scheduling.
+            for marker, hours in (() if "message_count" in details else (("first", first_h), ("second", second_h))):
+                key = f"reminder_{marker}_queued"
+                due_at = deadline - timedelta(hours=hours)
+                if now >= due_at and now < deadline and not details.get(key):
+                    created = _queue_task_message(db, task, now, reminder_key=f"due_{marker}", auto_send=auto_send)
+                    details[key] = True; details[f"reminder_{marker}_queued_at"] = now.isoformat()
+                    log(db, f"reminder.due_{marker}", f"Đã tạo {created} tin nhắc trước hạn ({hours} giờ) cho '{task.title}'.", entity_type="task", entity_id=task.id)
+            if now >= deadline and task.status != "overdue": task.status = "overdue"
+            overdue_key = "overdue_reminder_queued"
+            overdue_at = deadline + timedelta(hours=overdue_h)
+            if now >= overdue_at and now < deadline + timedelta(hours=24) and not details.get(overdue_key):
+                created = _queue_task_message(db, task, now, reminder_key="overdue", auto_send=auto_send)
+                details[overdue_key] = True; details["overdue_reminder_queued_at"] = now.isoformat()
+                log(db, "reminder.overdue", f"Đã tạo {created} tin nhắc quá hạn cho '{task.title}'.", entity_type="task", entity_id=task.id)
+            task.details = details
         db.commit()
     except Exception:
-        db.rollback()
-        raise
+        db.rollback(); raise
     finally:
         db.close()
 
 async def reminder_loop():
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(1)
         await asyncio.to_thread(reminder_sweep)
 
 @app.on_event("startup")

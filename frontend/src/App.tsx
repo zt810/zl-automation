@@ -4,6 +4,7 @@ import { api, fmtDate, shortDate } from "./lib/api";
 import type { Account, Activity as ActivityItem, CAM, Group, LeadIntake, OutboxItem, Overview, Shop, Task, TaskCreatePayload } from "./types";
 import StatusBadge from "./components/StatusBadge";
 type Page = "overview" | "lead-intake" | "tasks" | "accounts" | "teams" | "groups" | "shops" | "automation" | "auto-replies" | "logs" | "settings";
+const localDateTimeValue = (value: string | Date) => { const date = value instanceof Date ? value : new Date(value); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const NAV = [
     {
         label: "WORKSPACE", items: [
@@ -399,17 +400,13 @@ function LeadIntakePage({ intakes, groups, shops, onRefresh, notify }: {
             priority: active.suggested_priority || "normal",
             shop_id: match?.id || "",
             group_id: "",
-            deadline: "",
+            deadline: active.suggested_deadline ? localDateTimeValue(active.suggested_deadline) : "",
         });
     }, [active?.id]);
     const convert = async (event: React.FormEvent) => {
         event.preventDefault();
         if (!active)
             return;
-        if (!form.group_id) {
-            notify("Chọn nhóm KAM đích để điều phối task.", "error");
-            return;
-        }
         setBusy(true);
         try {
             await api.post(`/lead-intake/${active.id}/convert`, {
@@ -418,7 +415,7 @@ function LeadIntakePage({ intakes, groups, shops, onRefresh, notify }: {
                 priority: form.priority,
                 description: active.content,
                 shop_id: form.shop_id || null,
-                group_id: form.group_id,
+                group_id: null,
                 deadline: form.deadline
                     ? new Date(form.deadline).toISOString()
                     : null,
@@ -451,7 +448,7 @@ function LeadIntakePage({ intakes, groups, shops, onRefresh, notify }: {
     return <div className="space-y-4">
     <SectionHeading title="Hàng chờ tiếp nhận Leadẻ" action={<button className="btn-secondary" onClick={onRefresh}>
         <RefreshCw size={14}/> Làm mới</button>}/>
-    <div className="mb-2 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-800">Bước xử lý: nhận message → gợi ý loại task/độ ưu tiên → operator chọn shop và nhóm KAM → tạo task. Hệ thống không tự động giao việc hoặc gửi tin nhắn từ nội dung Lead.</div>
+    <div className="mb-2 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-800">Bước xử lý: nhận message → lọc nội dung và deadline → dò shop/chủ shop → tự định tuyến nhóm và KAM. Nếu không xác định được shop, hệ thống phân phối đến các KAM đang hoạt động; tin nhắn gửi shop vẫn phải qua hàng duyệt.</div>
     <div className="grid min-h-[560px] gap-4 xl:grid-cols-[360px_1fr]">
       <div className="panel overflow-hidden">
         <div className="border-b border-slate-100 px-4 py-3">
@@ -510,10 +507,7 @@ function LeadIntakePage({ intakes, groups, shops, onRefresh, notify }: {
               <input type="datetime-local" className="field" value={form.deadline} onChange={e => setForm(f => ({ ...f, deadline: e.target.value }))}/>
             </div>
           </div>
-          <div>
-            <label className="form-label">Nhóm KAM đích *</label>
-            <select required className="field" value={form.group_id} onChange={e => setForm(f => ({ ...f, group_id: e.target.value }))}>
-              <option value="">Chọn nhóm Seller/KAM</option>{targetGroups.map(g => <option key={g.id} value={g.id}>{g.name} · {g.cam_name}</option>)}</select>{targetGroups.length === 0 && <p className="mt-1 text-[10px] text-rose-600">Chưa có nhóm đích được ánh xạ. Hãy đồng bộ nhóm Zalo và gán KAM trước.</p>}</div>
+          
           <div className="flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-4">
             <button type="button" disabled={busy} onClick={dismiss} className="btn-secondary text-rose-600">Bỏ qua yêu cầu</button>
             <button disabled={busy || targetGroups.length === 0} className="btn-primary">{busy ? <LoaderCircle size={14} className="animate-spin"/> : <Check size={14}/>} Tạo task & phân công KAM</button>
@@ -621,7 +615,7 @@ function TaskCreateModal({ cams, groups, shops, onClose, onCreated }: {
 }) {
     const [form, setForm] = useState({
         title: "", task_type: "general", description: "", shop_id: "",
-        priority: "normal", deadline: "", drive_folder_id: "",
+        priority: "normal", deadline: "", drive_folder_id: "", send_mode: "immediate", send_at: "", message_count: "1", message_interval_seconds: "86400",
         product_name: "", current_price: "", target_price: "",
     });
     const [distributionType, setDistributionType] = useState<"specific" | "common">("specific");
@@ -680,6 +674,10 @@ function TaskCreateModal({ cams, groups, shops, onClose, onCreated }: {
                 cam_ids: distributionType === "common" ? selectedCamIds : [],
                 priority: form.priority,
                 deadline: form.deadline ? new Date(form.deadline).toISOString() : null,
+                send_mode: form.send_mode as "immediate" | "scheduled",
+                send_at: form.send_mode === "scheduled" && form.send_at ? new Date(form.send_at).toISOString() : null,
+                message_count: Math.max(1, Number(form.message_count) || 1),
+                message_interval_seconds: Math.max(5, Number(form.message_interval_seconds) || 86400),
                 drive_folder_id: form.drive_folder_id,
                 details: {
                     product_name: form.product_name,
@@ -785,8 +783,35 @@ function TaskCreateModal({ cams, groups, shops, onClose, onCreated }: {
         </div>
         <div>
           <label className="form-label">Deadline</label>
-          <input type="datetime-local" className="field" value={form.deadline} onChange={event => update("deadline", event.target.value)}/>
+          <input type="datetime-local" className="field" value={form.deadline} onChange={event => update("deadline", event.target.value)} required={form.send_mode === "scheduled"}/>
           <p className="mt-1 text-[11px] text-slate-400">Nếu quá deadline 24 giờ mà chưa hoàn thành, nhiệm vụ sẽ tự động bị hủy và dừng nhắc.</p>
+        </div>
+        <div className="rounded-xl border border-slate-200 p-3">
+          <label className="form-label">Lịch gửi tin trong thời gian nhiệm vụ</label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="form-label">Số lượng tin nhắn cần gửi (tùy chỉnh)</label>
+              <input className="field" type="number" min={1} max={10000} step={1} value={form.message_count}
+                onChange={e => update("message_count", e.target.value)} />
+              <p className="mt-1 text-[11px] text-slate-500">Bạn tự nhập số lượng từ 1 đến 10.000 tin cho nhiệm vụ này. Số lượng bao gồm tin đầu tiên; ví dụ nhập 8 nghĩa là hệ thống lập lịch tổng cộng 8 lần gửi.</p>
+            </div>
+            <div>
+              <label className="form-label">Khoảng cách giữa các tin (giây)</label>
+              <input className="field" type="number" min={5} max={2592000} step={1} value={form.message_interval_seconds}
+                onChange={e => update("message_interval_seconds", e.target.value)} />
+              <p className="mt-1 text-[11px] text-slate-500">Tối thiểu 5 giây; có thể nhập 3600 cho 1 giờ hoặc 86400 cho 1 ngày.</p>
+            </div>
+          </div>
+          <p className="mt-2 text-[11px] text-slate-500">Các tin được tạo vào hàng duyệt theo từng mốc thời gian, không dồn tất cả vào hàng duyệt ngay từ đầu. Lịch phải kết thúc không muộn hơn deadline.</p>
+        </div>
+        <div className="rounded-xl border border-slate-200 p-3">
+          <label className="form-label">Thời điểm đưa tin nhắn vào hàng duyệt</label>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button type="button" onClick={() => update("send_mode", "immediate")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${form.send_mode === "immediate" ? "border-blue-500 bg-blue-50 text-blue-700" : "border-slate-200 text-slate-600"}`}>Gửi ngay</button>
+            <button type="button" onClick={() => update("send_mode", "scheduled")} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${form.send_mode === "scheduled" ? "border-blue-500 bg-blue-50 text-blue-700" : "border-slate-200 text-slate-600"}`}>Lên lịch</button>
+          </div>
+          {form.send_mode === "scheduled" && <div className="mt-3"><label className="form-label">Thời gian đưa vào hàng duyệt</label><input type="datetime-local" className="field" value={form.send_at} min={localDateTimeValue(new Date())} max={form.deadline || undefined} onChange={e => update("send_at", e.target.value)} required/><p className="mt-1 text-[11px] text-slate-500">Đến thời điểm này, hệ thống mới tạo bản nháp trong Automation & Queue. Bạn vẫn cần duyệt trước khi gửi. Thời gian không được sau deadline.</p></div>}
+          {form.send_mode === "immediate" && <p className="mt-2 text-[11px] text-slate-500">Hệ thống đưa bản nháp vào hàng duyệt ngay sau khi tạo nhiệm vụ; không tự động gửi khi chưa được duyệt.</p>}
         </div>
         <div>
           <label className="form-label">Mô tả / yêu cầu</label>
@@ -809,11 +834,10 @@ function TaskDetailDrawer({ task, onClose, onUpdated, notify }: {
     onUpdated: () => void;
     notify: (m: string, t?: "success" | "error" | "info") => void;
 }) {
-    const [status, setStatus] = useState(task.status);
     const [priority, setPriority] = useState(task.priority);
     const [busy, setBusy] = useState(false);
     const save = async () => { setBusy(true); try {
-        await api.patch(`/tasks/${task.id}`, { status, priority });
+        await api.patch(`/tasks/${task.id}`, { priority });
         onUpdated();
     }
     catch (err) {
@@ -859,17 +883,6 @@ function TaskDetailDrawer({ task, onClose, onUpdated, notify }: {
             notify((err as Error).message || "Không thể chụp màn hình.", "info");
         }
     };
-    const draftMessage = async () => { setBusy(true); try {
-        const response = await api.post(`/tasks/${task.id}/draft-message`);
-        notify("Đã tạo bản nháp tin nhắn trong Outbox, cần duyệt trước khi gửi.", "info");
-        onUpdated();
-    }
-    catch (err) {
-        notify((err as Error).message, "error");
-    }
-    finally {
-        setBusy(false);
-    } };
     return <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/30" onClick={onClose}>
     <aside className="h-full w-full max-w-[540px] overflow-y-auto bg-white shadow-2xl" onClick={e => e.stopPropagation()}>
       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
@@ -912,20 +925,10 @@ function TaskDetailDrawer({ task, onClose, onUpdated, notify }: {
           </div>
         </div>}
         <div className="rounded-xl border border-slate-200 p-4">
-          <h4 className="text-sm font-bold text-slate-800">Cập nhật trạng thái</h4>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="form-label">Trạng thái</label>
-              <select className="field" value={status} onChange={e => setStatus(e.target.value)}>{["new", "queued", "in_progress", "waiting_shop", "needs_check", "needs_review", "completed", "overdue", "failed", "cancelled"].map(s => <option key={s} value={s}>{s}</option>)}</select>
-            </div>
-            <div>
-              <label className="form-label">Ưu tiên</label>
-              <select className="field" value={priority} onChange={e => setPriority(e.target.value)}>{["low", "normal", "high", "urgent"].map(s => <option key={s} value={s}>{s}</option>)}</select>
-            </div>
-          </div>
-          <button className="btn-primary mt-3 w-full" onClick={save} disabled={busy}>{busy && <LoaderCircle size={14} className="animate-spin"/>}Lưu thay đổi</button>
-          <button className="btn-secondary mt-2 w-full" onClick={draftMessage} disabled={busy || ["completed", "cancelled", "failed"].includes(task.status)}>
-            <MessageSquare size={14}/> Tạo tin nhắn yêu cầu shop xử lý</button>
+          <h4 className="text-sm font-bold text-slate-800">Cập nhật mức độ ưu tiên</h4>
+          <label className="form-label mt-3">Ưu tiên</label>
+          <select className="field" value={priority} onChange={e => setPriority(e.target.value)}>{["low", "normal", "high", "urgent"].map(s => <option key={s} value={s}>{s}</option>)}</select>
+          <button className="btn-primary mt-3 w-full" onClick={save} disabled={busy}>{busy && <LoaderCircle size={14} className="animate-spin"/>}Lưu mức độ ưu tiên</button>
         </div>
         <div className="rounded-xl border border-slate-200 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1648,9 +1651,10 @@ function AutomationPage({ outbox, settings, onRefresh, notify }: {
           <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition ${auto ? "left-6" : "left-1"}`}/>
         </button>
       </div>
-      <div className="mt-4 grid grid-cols-2 gap-3">
-        <InfoCard label="Nhắc trước hạn" value={`${settings?.reminder_hours_before ?? 24} giờ`}/>
-        <InfoCard label="Google Drive" value={settings?.google_configured ? "Đã cấu hình" : "Chưa cấu hình"}/>
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <InfoCard label="Nhắc lần 1" value={`${settings?.reminder_first_hours_before ?? 24} giờ trước hạn`}/>
+        <InfoCard label="Nhắc lần 2" value={`${settings?.reminder_second_hours_before ?? 2} giờ trước hạn`}/>
+        <InfoCard label="Nhắc quá hạn" value={`${settings?.overdue_reminder_hours_after ?? 23} giờ sau hạn`}/>
       </div>
     </div>
     <div className="panel overflow-hidden">
@@ -2214,7 +2218,20 @@ function SettingsPage({ settings, onRefresh, notify }: {
     const [sheetId, setSheetId] = useState(settings?.google_default_sheet_id || "");
     const [range, setRange] = useState("Tasks!A1:Z");
     const [busy, setBusy] = useState(false);
+    const [traffic, setTraffic] = useState({
+        min_send_interval_ms: Number(settings?.min_send_interval_ms ?? 12000),
+        reminder_first_hours_before: Number(settings?.reminder_first_hours_before ?? 24),
+        reminder_second_hours_before: Number(settings?.reminder_second_hours_before ?? 2),
+        overdue_reminder_hours_after: Number(settings?.overdue_reminder_hours_after ?? 23),
+    });
     useEffect(() => setSheetId(settings?.google_default_sheet_id || ""), [settings?.google_default_sheet_id]);
+    useEffect(() => setTraffic({ min_send_interval_ms: Number(settings?.min_send_interval_ms ?? 12000), reminder_first_hours_before: Number(settings?.reminder_first_hours_before ?? 24), reminder_second_hours_before: Number(settings?.reminder_second_hours_before ?? 2), overdue_reminder_hours_after: Number(settings?.overdue_reminder_hours_after ?? 23) }), [settings?.min_send_interval_ms, settings?.reminder_first_hours_before, settings?.reminder_second_hours_before, settings?.overdue_reminder_hours_after]);
+    const saveTraffic = async () => {
+        setBusy(true);
+        try { await api.patch("/settings", traffic); notify("Đã lưu cấu hình tốc độ gửi và lịch nhắc."); onRefresh(); }
+        catch (error) { notify((error as Error).message, "error"); }
+        finally { setBusy(false); }
+    };
     const sync = async () => {
         if (!sheetId.trim()) {
             notify("Nhập Google Spreadsheet ID trước.", "error");
@@ -2235,6 +2252,18 @@ function SettingsPage({ settings, onRefresh, notify }: {
     };
     return <div className="space-y-5">
     <SectionHeading title="Tích hợp bên ngoài"/>
+    <div className="panel p-5">
+      <h3 className="text-sm font-bold text-slate-900">Điều tiết gửi tin & lịch nhắc nhiệm vụ</h3>
+      <p className="mt-1 text-xs leading-5 text-slate-500">Áp dụng toàn cục cho tất cả tài khoản Zalo. Tin nhắn nhiệm vụ và tin nhắc vẫn nằm trong hàng duyệt, trừ khi bật tự động duyệt nhắc việc ở Automation & Queue.</p>
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <div><label className="form-label">Khoảng cách tối thiểu giữa hai lần gửi (giây)</label><input className="field" type="number" min={5} max={3600} value={Math.round(traffic.min_send_interval_ms / 1000)} onChange={e => setTraffic(v => ({ ...v, min_send_interval_ms: Number(e.target.value) * 1000 }))}/></div>
+        <div><label className="form-label">Nhắc lần 1 trước deadline (giờ)</label><input className="field" type="number" min={1} max={24} value={traffic.reminder_first_hours_before} onChange={e => setTraffic(v => ({ ...v, reminder_first_hours_before: Number(e.target.value) }))}/></div>
+        <div><label className="form-label">Nhắc lần 2 trước deadline (giờ)</label><input className="field" type="number" min={1} max={23} value={traffic.reminder_second_hours_before} onChange={e => setTraffic(v => ({ ...v, reminder_second_hours_before: Number(e.target.value) }))}/></div>
+        <div><label className="form-label">Nhắc quá hạn sau deadline (giờ)</label><input className="field" type="number" min={1} max={23} value={traffic.overdue_reminder_hours_after} onChange={e => setTraffic(v => ({ ...v, overdue_reminder_hours_after: Number(e.target.value) }))}/></div>
+      </div>
+      <p className="mt-3 text-[11px] text-slate-500">Mặc định: 12 giây giữa các tin; nhắc trước hạn ở mốc 24 giờ và 2 giờ; nhắc quá hạn ở mốc 23 giờ (trước khi nhiệm vụ tự hủy sau 24 giờ).</p>
+      <button className="btn-primary mt-4" onClick={saveTraffic} disabled={busy}>{busy ? <LoaderCircle size={14} className="animate-spin"/> : <Check size={14}/>} Lưu cấu hình gửi tin</button>
+    </div>
     <div className="grid gap-5 lg:grid-cols-2">
       <div className="panel p-5">
         <div className="flex items-center gap-3">

@@ -242,7 +242,7 @@ export class ZaloManager {
     if (!runtime?.api || runtime.status !== "connected") throw new Error("Account is not connected");
     const all = await runtime.api.getAllGroups();
     const ids = Object.keys(all?.gridVerMap ?? {});
-    const groups: Array<{ external_id: string; name: string }> = [];
+    const groups: Array<{ external_id: string; name: string; member_ids: string[] }> = [];
     // Keep batches small; the library documents getGroupInfo(string | string[]).
     for (let offset = 0; offset < ids.length; offset += 40) {
       const batch = ids.slice(offset, offset + 40);
@@ -250,10 +250,20 @@ export class ZaloManager {
       const map = info?.gridInfoMap ?? {};
       for (const id of batch) {
         const item = map[id] ?? {};
-        groups.push({ external_id: id, name: String(item.name ?? item.groupName ?? `Zalo group ${id}`) });
+        const memberIds: string[] = Array.isArray(item.memberIds) ? item.memberIds.map((value: unknown) => String(value)) : Array.isArray(item.currentMems) ? item.currentMems.map((member: any) => String(member?.id ?? "")).filter((value: string) => Boolean(value)) : [];
+        groups.push({ external_id: id, name: String(item.name ?? item.groupName ?? `Zalo group ${id}`), member_ids: [...new Set(memberIds.map((value) => value.trim()).filter((value) => Boolean(value)))] });
       }
     }
     return groups;
+  }
+
+  async lookupUserId(accountId: string, phone: string) {
+    const runtime = this.accounts.get(accountId);
+    if (!runtime?.api || runtime.status !== "connected") throw new Error("Account is not connected");
+    const normalized = String(phone ?? "").replace(/[^0-9]/g, "");
+    if (!normalized) throw new Error("A valid phone number is required");
+    const profile = await runtime.api.findUser(normalized);
+    return { uid: String(profile?.uid ?? profile?.userId ?? profile?.globalId ?? ""), display_name: String(profile?.display_name ?? profile?.displayName ?? "") };
   }
 
   async disconnect(accountId: string) {
@@ -314,6 +324,13 @@ export class ZaloManager {
       const item = claim.data?.item as OutboxItem | null;
       if (!item) return false;
       currentId = item.id;
+      // Re-check task state immediately before sending: a task may have been completed
+      // or cancelled after the claim request returned.
+      const validation = await backend.post(`/internal/outbox/${item.id}/validate`);
+      if (!validation.data?.allowed) {
+        console.info(`[gateway] blocked outbox ${item.id}: ${validation.data?.reason ?? "task no longer eligible"}`);
+        return true;
+      }
       // Enforce a global minimum interval between automated sends, across all connected accounts.
       try {
         const threadType = item.thread_type === "group" ? ThreadType.Group : ThreadType.User;

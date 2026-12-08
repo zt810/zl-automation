@@ -21,6 +21,8 @@ class LeadIntakeConvert(BaseModel):
     account_id: str | None = None
     deadline: datetime | None = None
     drive_folder_id: str = ""
+    send_mode: str = "immediate"
+    send_at: datetime | None = None
 
 class ShopCreate(BaseModel):
     name: str
@@ -48,6 +50,10 @@ class TaskCreate(BaseModel):
     deadline: datetime | None = None
     drive_folder_id: str = ""
     details: dict[str, Any] = Field(default_factory=dict)
+    send_mode: str = "immediate"
+    send_at: datetime | None = None
+    message_count: int = Field(default=1, ge=1, le=10000)
+    message_interval_seconds: int = Field(default=86400, ge=5, le=2592000)
 
 class TaskPatch(BaseModel):
     status: str | None = None

@@ -42,6 +42,14 @@ declare module "zca-js" {
         actions: null;
       };
 
+  export type ZaloGroupInfo = {
+    groupId: string;
+    name: string;
+    memberIds?: string[];
+    currentMems?: Array<{ id: string; dName?: string; zaloName?: string }>;
+    totalMember?: number;
+  };
+
   export class Zalo {
     constructor(options?: { selfListen?: boolean; checkUpdate?: boolean; logging?: boolean });
     loginQR(

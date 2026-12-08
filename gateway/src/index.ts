@@ -36,6 +36,10 @@ app.post("/accounts/:id/groups/sync", requireGatewayKey, async (req, res) => {
   try { res.json({ groups: await manager.syncGroups(String(req.params.id)) }); }
   catch (err) { res.status(409).json({ error: (err as Error).message }); }
 });
+app.post("/accounts/:id/users/lookup", requireGatewayKey, async (req, res) => {
+  try { res.json(await manager.lookupUserId(String(req.params.id), String(req.body?.phone ?? ""))); }
+  catch (err) { res.status(409).json({ error: (err as Error).message }); }
+});
 app.post("/accounts/:id/disconnect", requireGatewayKey, async (req, res) => {
   await manager.disconnect(String(req.params.id));
   res.json({ ok: true });
