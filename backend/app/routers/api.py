@@ -1358,6 +1358,10 @@ def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(de
     account = db.get(Account, payload.account_id)
     if not account: raise HTTPException(404, "Account not found")
     group = db.query(Group).filter(Group.external_id == payload.thread_id).first() if payload.thread_type == "group" else None
+    if not group or not group.is_active:
+        # Private chats and groups the tool does not manage: every feature works in active
+        # groups only, so store nothing (the account is often a personal Zalo).
+        return {"ok": True, "ignored": True}
     convo = db.query(Conversation).filter(Conversation.account_id == payload.account_id, Conversation.external_thread_id == payload.thread_id).first()
     now = datetime.now(timezone.utc)
     effective_message_id = payload.external_message_id or f"local-in-{uuid.uuid4()}"
