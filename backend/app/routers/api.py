@@ -1,5 +1,5 @@
 from __future__ import annotations
-import uuid, shutil, json
+import uuid, shutil, json, re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Query
@@ -312,7 +312,7 @@ def patch_cam(cam_id: str, payload: CamPatch, db: Session = Depends(get_db)):
 def list_groups(db: Session = Depends(get_db)):
     rows = db.query(Group).order_by(Group.name).all()
     return [{"id": x.id, "external_id": x.external_id, "name": x.name, "account_id": x.account_id, "cam_id": x.cam_id, "is_active": x.is_active,
-             "is_lead_source": x.is_lead_source,
+             "is_lead_source": x.is_lead_source, "member_count": len(x.member_ids or []),
              "account_name": db.get(Account, x.account_id).name if x.account_id and db.get(Account, x.account_id) else "—",
              "cam_name": db.get(CAM, x.cam_id).name if x.cam_id and db.get(CAM, x.cam_id) else "Chưa gán"} for x in rows]
 
@@ -400,55 +400,86 @@ def list_lead_intake(status: str = "pending", limit: int = Query(200, ge=1, le=1
             "sender_name": item.sender_name, "content": item.content,
             "suggested_title": item.suggested_title, "suggested_task_type": item.suggested_task_type,
             "suggested_priority": item.suggested_priority, "suggested_shop_name": item.suggested_shop_name,
-            "suggested_platform": item.suggested_platform, "status": item.status,
+            "suggested_platform": item.suggested_platform, "suggested_deadline": item.suggested_deadline, "status": item.status,
             "created_task_id": item.created_task_id, "created_at": item.created_at,
         })
     return result
 
 @router.post("/lead-intake/{intake_id}/convert")
-def convert_lead_intake(intake_id: str, payload: LeadIntakeConvert, db: Session = Depends(get_db)):
+async def convert_lead_intake(intake_id: str, payload: LeadIntakeConvert, db: Session = Depends(get_db)):
     intake = db.get(TaskIntake, intake_id)
     if not intake: raise HTTPException(404, "Không tìm thấy lead intake")
     if intake.status != "pending": raise HTTPException(409, f"Lead intake đã ở trạng thái {intake.status}")
     if payload.task_type not in {x["key"] for x in list_task_types()}: raise HTTPException(400, "Task type chưa được đăng ký")
     data = payload.model_dump()
-    group_id = data.get("group_id")
     shop = db.get(Shop, data["shop_id"]) if data.get("shop_id") else None
     if data.get("shop_id") and not shop: raise HTTPException(400, "Shop không tồn tại")
-    if not group_id and shop and shop.group_id: group_id = shop.group_id
-    group = db.get(Group, group_id) if group_id else None
-    if group_id and not group: raise HTTPException(400, "Nhóm đích không tồn tại")
-    if group and (group.is_lead_source or group.id == intake.group_id):
-        raise HTTPException(400, "Không thể giao task vào nhóm nhận Lead. Hãy chọn nhóm CAM phụ trách shop.")
-    if group and (not group.account_id or not group.cam_id):
-        raise HTTPException(409, "Nhóm đích cần được ánh xạ cả tài khoản Zalo và CAM trước khi điều phối.")
-    if group:
-        if data.get("cam_id") and group.cam_id and data["cam_id"] != group.cam_id:
-            raise HTTPException(409, "CAM được chọn không khớp với CAM đang phụ trách nhóm đích.")
-        if data.get("account_id") and group.account_id and data["account_id"] != group.account_id:
-            raise HTTPException(409, "Tài khoản được chọn không khớp với nhóm đích.")
-        data["cam_id"] = group.cam_id
-        data["account_id"] = group.account_id
-    elif shop:
-        data["cam_id"] = data.get("cam_id") or shop.cam_id
-        data["account_id"] = data.get("account_id")
+    selected_groups: list[Group] = []
+    routing_reason = ""
+    if shop:
+        owner_ref = (shop.owner_zalo_url or "").strip()
+        owner_token = owner_ref.rstrip("/").split("/")[-1].split("?")[0].strip()
+        owner_digits = re.sub(r"\D", "", owner_token)
+        possible_ids = {owner_token, owner_digits} - {""}
+        # A zalo.me URL commonly contains a phone number, not the internal UID.
+        # Resolve it through the connected account's supported zca-js findUser API.
+        if owner_digits:
+            account_ids = [row[0] for row in db.query(Account.id).filter(Account.status == "connected").all()]
+            async with httpx.AsyncClient(timeout=20) as client:
+                for account_id in account_ids:
+                    try:
+                        response = await client.post(
+                            f"{settings.gateway_base_url}/accounts/{account_id}/users/lookup",
+                            json={"phone": owner_digits}, headers={"X-Gateway-Key": settings.gateway_secret}
+                        )
+                        if response.is_success:
+                            uid = str(response.json().get("uid") or "").strip()
+                            if uid: possible_ids.add(uid)
+                    except httpx.RequestError:
+                        continue
+        if possible_ids:
+            matches = db.query(Group).filter(Group.is_active == True, Group.is_lead_source == False).all()
+            selected_groups = [g for g in matches if possible_ids.intersection(set(str(x) for x in (g.member_ids or [])))]
+            if selected_groups: routing_reason = "matched_shop_owner_group"
+        if not selected_groups and shop.group_id:
+            fallback = db.get(Group, shop.group_id)
+            if fallback and fallback.is_active and not fallback.is_lead_source:
+                selected_groups = [fallback]
+                routing_reason = "shop_configured_group_fallback"
+        if not selected_groups: routing_reason = "shop_known_owner_group_unresolved"
+    if not selected_groups:
+        # Missing/unknown shop or unresolved ownership: broadcast to every eligible group
+        # managed by an active KAM, deduplicated by group ID.
+        selected_groups = db.query(Group).join(CAM, Group.cam_id == CAM.id).filter(
+            Group.is_active == True, Group.is_lead_source == False, CAM.is_active == True
+        ).order_by(Group.name.asc()).all()
+        routing_reason = "broadcast_all_active_kam_groups"
+    eligible = []
+    for group in selected_groups:
+        account = db.get(Account, group.account_id) if group.account_id else None
+        kam = db.get(CAM, group.cam_id) if group.cam_id else None
+        if group.is_active and not group.is_lead_source and group.external_id and not group.external_id.startswith("DEMO-") and account and account.status == "connected" and kam and kam.is_active:
+            if group.id not in {g.id for g in eligible}: eligible.append(group)
+    if not eligible:
+        raise HTTPException(409, "Không tìm thấy nhóm đích hợp lệ. Hãy kiểm tra shop, thành viên nhóm, ánh xạ KAM và tài khoản Zalo đang kết nối.")
+    group_ids = [g.id for g in eligible]
+    first = eligible[0]
     details = {
-        "lead_message": intake.content,
-        "lead_sender": intake.sender_name,
-        "lead_source_group": intake.group_id,
-        "lead_source_message_id": intake.external_message_id,
+        "lead_message": intake.content, "lead_sender": intake.sender_name,
+        "lead_source_group": intake.group_id, "lead_source_message_id": intake.external_message_id,
+        "distribution_type": "specific" if shop and routing_reason == "matched_shop_owner_group" else "common",
+        "group_ids": group_ids, "cam_ids": list(dict.fromkeys(g.cam_id for g in eligible if g.cam_id)),
+        "lead_routing_reason": routing_reason, "lead_owner_zalo_url": shop.owner_zalo_url if shop else "",
     }
     task = Task(id=str(uuid.uuid4()), title=data["title"].strip(), task_type=data["task_type"],
-                description=data.get("description") or intake.content, priority=data.get("priority") or "normal",
-                shop_id=data.get("shop_id"), group_id=group.id if group else None,
-                cam_id=data.get("cam_id"), account_id=data.get("account_id"),
-                deadline=data.get("deadline"), drive_folder_id=data.get("drive_folder_id") or "", details=details)
-    db.add(task)
-    intake.status = "converted"
-    intake.created_task_id = task.id
-    log(db, "lead_intake.converted", f"Đã chuyển lead từ {intake.group_id} thành task '{task.title}'.", entity_type="task", entity_id=task.id)
+        description=data.get("description") or intake.content, priority=data.get("priority") or "normal",
+        shop_id=shop.id if shop else None, group_id=first.id, cam_id=first.cam_id, account_id=first.account_id,
+        deadline=data.get("deadline") or intake.suggested_deadline, drive_folder_id=data.get("drive_folder_id") or "", details=details)
+    db.add(task); intake.status = "converted"; intake.created_task_id = task.id
+    log(db, "lead_intake.converted", f"Đã chuyển Lead thành task '{task.title}', định tuyến {len(eligible)} nhóm ({routing_reason}).", entity_type="task", entity_id=task.id)
     db.commit()
-    return _task(task, db)
+    result = _task(task, db); result["routing_reason"] = routing_reason
+    return result
 
 @router.post("/lead-intake/{intake_id}/dismiss")
 def dismiss_lead_intake(intake_id: str, db: Session = Depends(get_db)):
@@ -474,6 +505,30 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db)):
         raise HTTPException(400, "Task type chưa được đăng ký")
 
     data = payload.model_dump()
+    send_mode = (data.pop("send_mode", "immediate") or "immediate").strip().lower()
+    send_at = data.pop("send_at", None)
+    message_count = int(data.pop("message_count", 1) or 1)
+    message_interval_seconds = int(data.pop("message_interval_seconds", 86400) or 86400)
+    if not 1 <= message_count <= 10000:
+        raise HTTPException(400, "Số tin nhắn phải từ 1 đến 10.000.")
+    if not 5 <= message_interval_seconds <= 2592000:
+        raise HTTPException(400, "Khoảng cách giữa các tin phải từ 5 giây đến 30 ngày.")
+    if send_mode not in {"immediate", "scheduled"}: raise HTTPException(400, "send_mode không hợp lệ")
+    now_utc = datetime.now(timezone.utc)
+    if send_mode == "immediate": send_at = now_utc
+    elif not send_at: raise HTTPException(400, "Vui lòng chọn thời điểm gửi")
+    elif not data.get("deadline"): raise HTTPException(400, "Cần đặt deadline khi lên lịch gửi để kiểm tra thời điểm gửi không vượt hạn.")
+    if send_at and send_at.tzinfo is None: send_at = send_at.replace(tzinfo=timezone.utc)
+    if send_at and data.get("deadline"):
+        deadline_value = data["deadline"]
+        if deadline_value.tzinfo is None: deadline_value = deadline_value.replace(tzinfo=timezone.utc)
+        if send_at > deadline_value: raise HTTPException(400, "Thời điểm gửi không được sau deadline")
+        last_message_at = send_at + timedelta(seconds=(message_count - 1) * message_interval_seconds)
+        if last_message_at > deadline_value:
+            raise HTTPException(400, "Lịch gửi không vừa khoảng thời gian đến deadline. Hãy giảm số tin hoặc rút ngắn khoảng cách.")
+    elif message_count > 1:
+        raise HTTPException(400, "Cần đặt deadline khi cấu hình gửi nhiều tin nhắn.")
+    if send_at and send_at < now_utc - timedelta(minutes=1): raise HTTPException(400, "Thời điểm gửi không thể ở quá khứ")
     distribution_type = (data.pop("distribution_type", None) or "specific").strip().lower()
     requested_group_ids = data.pop("group_ids", []) or []
     requested_cam_ids = data.pop("cam_ids", []) or []
@@ -546,6 +601,10 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db)):
     target_ids = [group.id for group in eligible_groups]
     first_group = eligible_groups[0]
     details.update({
+        "send_mode": send_mode, "send_at": send_at.isoformat() if send_at else None, "initial_message_queued": False,
+        "message_count": message_count,
+        "message_interval_seconds": message_interval_seconds,
+        "message_schedule_next_index": 0,
         "distribution_type": distribution_type,
         "cam_ids": cam_ids,
         "group_ids": target_ids,
@@ -755,7 +814,7 @@ def draft_task_message(task_id: str, db: Session = Depends(get_db)):
         outbox = Outbox(
             id=str(uuid.uuid4()), request_id=str(uuid.uuid4()),
             account_id=group.account_id, thread_id=group.external_id,
-            thread_type="group", content=content, task_id=item.id, state="pending"
+            thread_type="group", content=content, task_id=item.id, purpose="task_initial", state="pending"
         )
         db.add(outbox)
         created.append({"outbox_id": outbox.id, "group_id": group.id, "group_name": group.name, "state": outbox.state})
@@ -838,6 +897,7 @@ async def sync_account_groups(account_id: str, payload: dict | None = None, db: 
                 skipped += 1
                 continue
             group.name = str(remote.get("name") or group.name)
+            group.member_ids = [str(v) for v in (remote.get("member_ids") or []) if str(v)]
             group.account_id = account_id
             if cam and not group.cam_id: group.cam_id = cam.id
             updated += 1
@@ -847,7 +907,7 @@ async def sync_account_groups(account_id: str, payload: dict | None = None, db: 
             if active_count >= cam.max_groups:
                 skipped += 1
                 continue
-        db.add(Group(id=str(uuid.uuid4()), external_id=external_id, name=str(remote.get("name") or f"Zalo group {external_id}"), account_id=account_id, cam_id=cam.id if cam else None))
+        db.add(Group(id=str(uuid.uuid4()), external_id=external_id, name=str(remote.get("name") or f"Zalo group {external_id}"), account_id=account_id, cam_id=cam.id if cam else None, member_ids=[str(v) for v in (remote.get("member_ids") or []) if str(v)]))
         added += 1
     log(db, "zalo.groups_synced", f"Đồng bộ nhóm {account.name}: mới {added}, cập nhật {updated}, bỏ qua {skipped} do trùng tài khoản hoặc giới hạn KAM.", entity_type="account", entity_id=account_id)
     db.commit()
@@ -956,20 +1016,41 @@ def list_logs(limit: int = Query(100, ge=1, le=500), db: Session = Depends(get_d
 
 @router.get("/settings")
 def get_settings(db: Session = Depends(get_db)):
-    enabled = db.get(Setting, "auto_send_reminders")
-    auto_reply_enabled = db.get(Setting, "auto_reply_enabled")
-    return {"auto_send_reminders": enabled.value == "true" if enabled else settings.auto_send_reminders,
-            "auto_reply_enabled": auto_reply_enabled.value == "true" if auto_reply_enabled else False,
-            "google_configured": bool(settings.google_service_account_file), "google_default_sheet_id": settings.google_default_sheet_id,
-            "reminder_hours_before": settings.reminder_hours_before}
+    def value(key: str, default: str) -> str:
+        row = db.get(Setting, key); return row.value if row and row.value else default
+    return {
+        "auto_send_reminders": value("auto_send_reminders", "true" if settings.auto_send_reminders else "false") == "true",
+        "auto_reply_enabled": value("auto_reply_enabled", "false") == "true",
+        "google_configured": bool(settings.google_service_account_file), "google_default_sheet_id": settings.google_default_sheet_id,
+        "reminder_hours_before": settings.reminder_hours_before,
+        "min_send_interval_ms": int(value("min_send_interval_ms", "12000")),
+        "reminder_first_hours_before": int(value("reminder_first_hours_before", "24")),
+        "reminder_second_hours_before": int(value("reminder_second_hours_before", "2")),
+        "overdue_reminder_hours_after": int(value("overdue_reminder_hours_after", "23")),
+    }
 
 @router.patch("/settings")
 def patch_settings(payload: dict, db: Session = Depends(get_db)):
-    if "auto_send_reminders" in payload:
-        row = db.get(Setting, "auto_send_reminders") or Setting(key="auto_send_reminders")
-        row.value = "true" if bool(payload["auto_send_reminders"]) else "false"; db.add(row)
-        log(db, "settings.updated", f"Tự động gửi nhắc việc: {'bật' if row.value == 'true' else 'tắt'}.")
-        db.commit()
+    allowed = {
+        "auto_send_reminders": ("auto_send_reminders", lambda v: "true" if bool(v) else "false"),
+        "min_send_interval_ms": ("min_send_interval_ms", lambda v: str(max(5000, min(int(v), 3600000)))),
+        "reminder_first_hours_before": ("reminder_first_hours_before", lambda v: str(max(1, min(int(v), 24)))),
+        "reminder_second_hours_before": ("reminder_second_hours_before", lambda v: str(max(1, min(int(v), 23)))),
+        "overdue_reminder_hours_after": ("overdue_reminder_hours_after", lambda v: str(max(1, min(int(v), 23)))),
+    }
+    for field, (key, convert) in allowed.items():
+        if field not in payload: continue
+        try: normalized = convert(payload[field])
+        except (TypeError, ValueError): raise HTTPException(400, f"Giá trị {field} không hợp lệ")
+        row = db.get(Setting, key) or Setting(key=key); row.value = normalized; db.add(row)
+    first_row = db.get(Setting, "reminder_first_hours_before")
+    second_row = db.get(Setting, "reminder_second_hours_before")
+    if first_row and second_row and int(second_row.value) >= int(first_row.value):
+        db.rollback()
+        raise HTTPException(400, "Mốc nhắc lần 2 phải nhỏ hơn mốc nhắc lần 1.")
+    db.commit()
+    log(db, "settings.updated", "Đã cập nhật cấu hình tốc độ gửi và lịch nhắc nhiệm vụ.")
+    db.commit()
     return get_settings(db)
 
 @router.post("/auto-replies/import/preview")
@@ -1194,6 +1275,14 @@ def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(de
         existing_intake = db.query(TaskIntake).filter(TaskIntake.account_id == payload.account_id, TaskIntake.external_message_id == effective_message_id).first()
         if not existing_intake:
             suggestions = classify_lead_message(payload.content, payload.sender_name)
+            # Strong exact-name filter: only infer a shop when its registered name appears
+            # as a complete phrase in the message; avoid speculative fuzzy assignment.
+            normalized_message = re.sub(r"\s+", " ", payload.content.casefold())
+            known_shops = db.query(Shop).order_by(Shop.name.desc()).all()
+            matches = [shop for shop in known_shops if len(shop.name.strip()) >= 3 and shop.name.casefold() in normalized_message]
+            if len(matches) == 1:
+                suggestions["suggested_shop_name"] = matches[0].name
+                suggestions["suggested_platform"] = suggestions.get("suggested_platform") or matches[0].platform
             intake = TaskIntake(id=str(uuid.uuid4()), account_id=payload.account_id, group_id=group.id,
                                 external_message_id=effective_message_id, sender_name=payload.sender_name or "Lead",
                                 content=payload.content, **suggestions)
@@ -1265,6 +1354,14 @@ def gateway_claim_outbox(account_id: str, x_gateway_key: str | None = Header(def
     if not account or account.status != "connected":
         return {"item": None}
 
+    min_interval = max(5000, int((db.get(Setting, "min_send_interval_ms").value if db.get(Setting, "min_send_interval_ms") else "12000") or "12000"))
+    last_sent = db.get(Setting, "global_last_send_at")
+    if last_sent and last_sent.value:
+        try:
+            last_dt = datetime.fromisoformat(last_sent.value)
+            if last_dt.tzinfo is None: last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - last_dt < timedelta(milliseconds=min_interval): return {"item": None}
+        except ValueError: pass
     candidates = db.query(Outbox).filter(
         Outbox.account_id == account_id, Outbox.state == "approved"
     ).order_by(Outbox.created_at).limit(50).all()
@@ -1276,6 +1373,12 @@ def gateway_claim_outbox(account_id: str, x_gateway_key: str | None = Header(def
                 item.state = "cancelled"
                 item.last_error = "Nhiệm vụ đã kết thúc/hủy; gateway đã chặn gửi."
                 continue
+            if linked_task.deadline and (item.purpose in {"task_initial", "reminder_due_first", "reminder_due_second"} or item.purpose.startswith("task_repeat_")):
+                linked_deadline = linked_task.deadline if linked_task.deadline.tzinfo else linked_task.deadline.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= linked_deadline:
+                    item.state = "cancelled"
+                    item.last_error = "Tin nhắn yêu cầu/nhắc trước hạn đã hết hiệu lực sau deadline."
+                    continue
             if _cancel_expired_task(db, linked_task):
                 item.state = "cancelled"
                 item.last_error = "Nhiệm vụ đã tự động hủy sau 24 giờ quá deadline."
@@ -1304,6 +1407,28 @@ def gateway_claim_outbox(account_id: str, x_gateway_key: str | None = Header(def
     db.commit()
     return {"item": None}
 
+@router.post("/internal/outbox/{outbox_id}/validate")
+def gateway_validate_outbox(outbox_id: str, x_gateway_key: str | None = Header(default=None), db: Session = Depends(get_db)):
+    """Final server-side safety check immediately before Gateway calls Zalo."""
+    _require_gateway(x_gateway_key)
+    item = db.get(Outbox, outbox_id)
+    if not item or item.state != "processing": return {"allowed": False, "reason": "Outbox item is no longer processing."}
+    if item.task_id:
+        task = db.get(Task, item.task_id)
+        if not task or task.status in {"completed", "cancelled", "failed"}:
+            item.state = "cancelled"; item.last_error = "Nhiệm vụ đã kết thúc trước khi Gateway gửi tin."
+            db.commit(); return {"allowed": False, "reason": item.last_error}
+        if _cancel_expired_task(db, task):
+            item.state = "cancelled"; item.last_error = "Nhiệm vụ đã tự động hủy trước khi Gateway gửi tin."
+            db.commit(); return {"allowed": False, "reason": item.last_error}
+        if task.deadline and (item.purpose in {"task_initial", "reminder_due_first", "reminder_due_second"} or item.purpose.startswith("task_repeat_")):
+            deadline = task.deadline if task.deadline.tzinfo else task.deadline.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= deadline:
+                item.state = "cancelled"; item.last_error = "Tin nhắn trước hạn đã hết hiệu lực."
+                db.commit(); return {"allowed": False, "reason": item.last_error}
+    return {"allowed": True}
+
+
 @router.post("/internal/outbox/{outbox_id}/result")
 def gateway_outbox_result(outbox_id: str, payload: GatewayResult, x_gateway_key: str | None = Header(default=None), db: Session = Depends(get_db)):
     _require_gateway(x_gateway_key)
@@ -1311,6 +1436,8 @@ def gateway_outbox_result(outbox_id: str, payload: GatewayResult, x_gateway_key:
     if not item: raise HTTPException(404, "Outbox not found")
     if payload.state not in {"sent", "failed", "unknown"}: raise HTTPException(400, "Invalid result state")
     item.state = payload.state; item.last_error = payload.error; item.processed_at = datetime.now(timezone.utc)
+    global_last = db.get(Setting, "global_last_send_at") or Setting(key="global_last_send_at")
+    global_last.value = item.processed_at.isoformat(); db.add(global_last)
     if payload.state == "sent":
         if item.task_id:
             related_task = db.get(Task, item.task_id)

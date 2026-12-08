@@ -38,6 +38,7 @@ class Group(Base):
     cam_id: Mapped[str | None] = mapped_column(ForeignKey("cams.id"), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_lead_source: Mapped[bool] = mapped_column(Boolean, default=False)
+    member_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 class Shop(Base):
@@ -90,6 +91,7 @@ class TaskIntake(Base):
     suggested_priority: Mapped[str] = mapped_column(String(20), default="normal")
     suggested_shop_name: Mapped[str] = mapped_column(String(180), default="")
     suggested_platform: Mapped[str] = mapped_column(String(40), default="")
+    suggested_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     created_task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -133,6 +135,7 @@ class Outbox(Base):
     content: Mapped[str] = mapped_column(Text)
     mentions: Mapped[list[dict] | None] = mapped_column(JSON, default=list)
     task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"), nullable=True)
+    purpose: Mapped[str] = mapped_column(String(40), default="task")
     state: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str] = mapped_column(Text, default="")

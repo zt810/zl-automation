@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     app_name: str = "ZL Auto"
     database_url: str = f"sqlite:///{(ROOT_DIR / 'data' / 'zalo_ops.db').as_posix()}"
     gateway_base_url: str = "http://127.0.0.1:3100"
-    gateway_secret: str = "change-this-local-secret"
+    gateway_secret: str = "e49c17b9bfa149949daf64eba221b3f1d5c838f50b3144a4826e7978598a9083"
     auto_send_reminders: bool = False
     reminder_hours_before: int = 24
     storage_dir: str = str(ROOT_DIR / "storage")
