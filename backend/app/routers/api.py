@@ -14,6 +14,8 @@ from ..config import settings
 from ..task_registry import list_task_types, get_task_type
 from ..services.logging import log
 from ..services.auto_reply import select_reply_rule
+from ..services.ai_reply import ai_enabled, ai_answer, ESCALATE, SKIP
+import anthropic
 from ..services.auto_reply_importer import (
     MAX_IMPORT_FILE_BYTES,
     RuleImportError,
@@ -523,6 +525,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db)):
         kam = db.get(CAM, group.cam_id) if group.cam_id else None
         eligible = (
             group.is_active
+            and not group.is_lead_source  # nhóm Lead là nhóm nội bộ, không nhận tin giao việc cho shop
             and bool(group.external_id)
             and not group.external_id.startswith("DEMO-")
             and account is not None
@@ -1158,6 +1161,13 @@ def gateway_account_status(account_id: str, payload: GatewayAccountStatus, x_gat
     log(db, "zalo.account_status", f"{item.name}: {payload.status}" + (f" — {payload.error}" if payload.error else ""), "warning" if payload.status == "error" else "info", "account", item.id)
     db.commit(); return {"ok": True}
 
+def _escalate_to_kam(db: Session, group: Group, convo: Conversation, payload: InboundEvent):
+    kam = db.get(CAM, group.cam_id) if group.cam_id else None
+    log(db, "auto_reply.escalated",
+        f"Cần {kam.name if kam else 'KAM'} trả lời trong nhóm {group.name}: \"{payload.content[:200]}\" ({payload.sender_name or 'Shop'})",
+        "warning", "conversation", convo.id)
+
+
 @router.post("/internal/events/message")
 def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(default=None), db: Session = Depends(get_db)):
     _require_gateway(x_gateway_key)
@@ -1200,8 +1210,8 @@ def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(de
             log(db, "task.shop_replied", f"Shop có vẻ đã xử lý task '{task.title}'. Chuyển sang cần người kiểm tra.", entity_type="task", entity_id=task.id)
 
     # Seller reply bot: respond only in explicitly selected, real, mapped groups.
-    # The rule supplies a pre-approved answer; the sender is tagged using the sender UID
-    # received from the group message event. No free-form answer is generated here.
+    # A keyword rule supplies a pre-approved answer first. If none matches and an LLM key
+    # is configured, the AI answers strictly from the same rules (the FAQ) or escalates to the KAM.
     auto_enabled = db.get(Setting, "auto_reply_enabled")
     allowed_groups_row = db.get(Setting, "auto_reply_group_ids")
     rules_row = db.get(Setting, "auto_reply_rules")
@@ -1214,10 +1224,28 @@ def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(de
         except (TypeError, json.JSONDecodeError):
             allowed_group_ids, reply_rules = [], []
         if group.id in allowed_group_ids:
-            matched_rule = select_reply_rule(payload.content, reply_rules if isinstance(reply_rules, list) else [])
+            reply_rules = reply_rules if isinstance(reply_rules, list) else []
+            matched_rule = select_reply_rule(payload.content, reply_rules)
+            answer_text, answer_source = "", ""
             if matched_rule:
+                answer_text = str(matched_rule["answer"]).strip()
+                answer_source = f"quy tắc '{matched_rule.get('title', 'Phản hồi seller')}'"
+            elif ai_enabled():
+                try:
+                    ai_result = ai_answer(payload.content, reply_rules)
+                except anthropic.APIError as exc:
+                    ai_result = ESCALATE
+                    log(db, "auto_reply.ai_error", f"AI lỗi ({type(exc).__name__}); chuyển KAM xử lý.", "warning", "conversation", convo.id)
+                if ai_result == ESCALATE:
+                    _escalate_to_kam(db, group, convo, payload)
+                elif ai_result != SKIP:
+                    answer_text, answer_source = ai_result, "AI theo FAQ"
+            elif "?" in payload.content:
+                # No AI configured: still tell the KAM about unanswered questions.
+                _escalate_to_kam(db, group, convo, payload)
+            if answer_text:
                 seller_label = "@" + (payload.sender_name or "Shop").replace("\n", " ").strip()[:70]
-                reply_content = f"{seller_label} {str(matched_rule['answer']).strip()}"
+                reply_content = f"{seller_label} {answer_text}"
                 mention_length = len(seller_label.encode("utf-16-le")) // 2
                 auto_item = Outbox(
                     id=str(uuid.uuid4()), request_id=str(uuid.uuid4()), account_id=payload.account_id,
@@ -1226,7 +1254,7 @@ def gateway_message(payload: InboundEvent, x_gateway_key: str | None = Header(de
                     state="approved",
                 )
                 db.add(auto_item)
-                log(db, "auto_reply.queued", f"Đã chọn quy tắc '{matched_rule.get('title', 'Phản hồi seller')}' và đưa câu trả lời vào hàng gửi.",
+                log(db, "auto_reply.queued", f"Đã trả lời bằng {answer_source} và đưa vào hàng gửi.",
                     entity_type="outbox", entity_id=auto_item.id)
     db.commit(); return {"ok": True, "conversation_id": convo.id}
 

@@ -6,3 +6,5 @@
 storage/*
 !storage/.gitkeep
 !data/.gitkeep
+.env
+data/*.db

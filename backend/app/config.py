@@ -17,5 +17,8 @@ class Settings(BaseSettings):
     google_default_drive_folder_id: str = ""
     timezone: str = "Asia/Ho_Chi_Minh"
     task_plugin_modules: str = ""
+    llm_api_key: str = ""
+    llm_base_url: str = ""
+    llm_model: str = "claude-haiku-5-5"
 
 settings = Settings()
