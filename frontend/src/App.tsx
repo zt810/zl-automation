@@ -99,7 +99,8 @@ function App() {
                 api.get("/overview"), api.get("/tasks"), api.get("/accounts"), api.get("/cams"), api.get("/groups"),
                 api.get("/shops"), api.get("/lead-intake"), api.get("/outbox"), api.get("/logs"), api.get("/settings"),
             ]);
-            const setters: Array<(value: any) => void> = [setOverview, setTasks, setAccounts, setCams, setGroups, setShops, setLeadIntakes, setOutbox, setLogs, setSettings];
+            // Inactive groups (e.g. personal groups pulled in by a sync) stay out of every list and picker.
+            const setters: Array<(value: any) => void> = [setOverview, setTasks, setAccounts, setCams, (rows: Group[]) => setGroups(rows.filter(g => g.is_active)), setShops, setLeadIntakes, setOutbox, setLogs, setSettings];
             requests.forEach((result, index) => { if (result.status === "fulfilled")
                 setters[index](result.value.data); });
             const firstError = requests.find((x) => x.status === "rejected") as PromiseRejectedResult | undefined;
