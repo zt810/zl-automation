@@ -35,7 +35,6 @@ type OutboxItem = { id: string; request_id: string; thread_id: string; thread_ty
 export class ZaloManager {
   private accounts = new Map<string, RuntimeAccount>();
   private outboxBusy = false;
-  private lastAutomaticSendAt = 0;
   private roundRobinIndex = 0;
 
   list() {
@@ -295,7 +294,6 @@ export class ZaloManager {
 
   private async pollAllAccounts() {
     if (this.outboxBusy) return;
-    if (Date.now() - this.lastAutomaticSendAt < config.minSendIntervalMs) return;
     const connected = [...this.accounts.values()].filter((item) => item.status === "connected" && item.api);
     if (!connected.length) return;
 
@@ -331,7 +329,8 @@ export class ZaloManager {
         console.info(`[gateway] blocked outbox ${item.id}: ${validation.data?.reason ?? "task no longer eligible"}`);
         return true;
       }
-      // Enforce a global minimum interval between automated sends, across all connected accounts.
+      // The global minimum interval between sends is enforced by the backend claim
+      // (Integration Settings > min_send_interval_ms); the gateway sends one item at a time.
       try {
         const threadType = item.thread_type === "group" ? ThreadType.Group : ThreadType.User;
         const messagePayload = item.mentions?.length
@@ -345,9 +344,6 @@ export class ZaloManager {
         const message = (err as Error).message ?? "sendMessage failed";
         // Do not automatically retry: the network may fail after Zalo has accepted the send.
         await backend.post(`/internal/outbox/${item.id}/result`, { state: "unknown", error: message });
-      } finally {
-        // Start the cooldown after the send attempt finishes, not when it begins.
-        this.lastAutomaticSendAt = Date.now();
       }
       return true;
     } catch (err) {

@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import inspect, text, DateTime, JSON
+from sqlalchemy import inspect, text, DateTime, JSON, or_
 from .config import settings
 from .database import Base, engine, SessionLocal
 from .models import Account, CAM, Group, Shop, Task, TaskIntake, Conversation, Message, Outbox, ActivityLog, Setting
@@ -235,6 +235,19 @@ def reminder_sweep():
                     {Outbox.state: "cancelled", Outbox.last_error: "Nhiệm vụ tự động hủy sau 24 giờ kể từ deadline."}, synchronize_session=False)
                 log(db, "task.auto_cancelled", f"Nhiệm vụ '{task.title}' tự động hủy sau 24 giờ quá deadline. Đã hủy {cancelled} tin chưa gửi.", "warning", "task", task.id)
                 continue
+            unsent = db.query(Outbox).filter(Outbox.task_id == task.id, Outbox.state.in_(["pending", "approved", "processing"]))
+            if deadline and now >= deadline:
+                # Pre-deadline messages expire at the deadline; drop unsent ones here too
+                # (the claim only sees approved items), so they cannot block the overdue reminder.
+                unsent.filter(Outbox.state.in_(["pending", "approved"]), or_(
+                    Outbox.purpose.in_(["task_initial", "reminder_due_first", "reminder_due_second"]),
+                    Outbox.purpose.like("task_repeat_%"),
+                )).update({Outbox.state: "cancelled", Outbox.last_error: "Tin nhắn trước hạn đã hết hiệu lực sau deadline."}, synchronize_session=False)
+            # One round at a time: a task's next message (repeat or reminder) waits until every
+            # message of its previous round has left the queue. The queue sends one message per
+            # min_send_interval across all groups, so a short task interval would otherwise stack
+            # rounds on top of each other in the same groups.
+            in_flight = unsent.first() is not None
             # Per-task message schedule: total count includes the first request.
             # Each occurrence enters Outbox only when its own due time arrives.
             if "message_count" in details:
@@ -260,7 +273,7 @@ def reminder_sweep():
                         details["message_schedule_next_index"] = message_count
                         details["message_schedule_finished"] = True
                         break
-                    if now < due_at:
+                    if now < due_at or (next_index > 0 and in_flight):
                         break
                     reminder_key = None if next_index == 0 else "repeat"
                     created = _queue_task_message(
@@ -268,6 +281,7 @@ def reminder_sweep():
                         auto_send=(auto_send if next_index > 0 else False),
                         schedule_index=next_index
                     )
+                    in_flight = in_flight or created > 0
                     details["message_schedule_last_queued_at"] = now.isoformat()
                     details["message_schedule_next_index"] = next_index + 1
                     details[f"message_{next_index + 1}_queued_at"] = now.isoformat()
@@ -300,18 +314,21 @@ def reminder_sweep():
             if deadline is None:
                 task.details = details
                 continue
-            # Legacy fixed reminders remain only for tasks created before custom scheduling.
-            for marker, hours in (() if "message_count" in details else (("first", first_h), ("second", second_h))):
+            # Default reminders (2 before the deadline, 1 after) apply to every task; the custom
+            # message_count schedule adds to them. They share the one-round-at-a-time rule.
+            for marker, hours in (("first", first_h), ("second", second_h)):
                 key = f"reminder_{marker}_queued"
                 due_at = deadline - timedelta(hours=hours)
-                if now >= due_at and now < deadline and not details.get(key):
+                if now >= due_at and now < deadline and not details.get(key) and not in_flight:
                     created = _queue_task_message(db, task, now, reminder_key=f"due_{marker}", auto_send=auto_send)
+                    in_flight = in_flight or created > 0
                     details[key] = True; details[f"reminder_{marker}_queued_at"] = now.isoformat()
+                    details["message_schedule_last_queued_at"] = now.isoformat()  # next repeat waits a full interval
                     log(db, f"reminder.due_{marker}", f"Đã tạo {created} tin nhắc trước hạn ({hours} giờ) cho '{task.title}'.", entity_type="task", entity_id=task.id)
             if now >= deadline and task.status != "overdue": task.status = "overdue"
             overdue_key = "overdue_reminder_queued"
             overdue_at = deadline + timedelta(hours=overdue_h)
-            if now >= overdue_at and now < deadline + timedelta(hours=24) and not details.get(overdue_key):
+            if now >= overdue_at and now < deadline + timedelta(hours=24) and not details.get(overdue_key) and not in_flight:
                 created = _queue_task_message(db, task, now, reminder_key="overdue", auto_send=auto_send)
                 details[overdue_key] = True; details["overdue_reminder_queued_at"] = now.isoformat()
                 log(db, "reminder.overdue", f"Đã tạo {created} tin nhắc quá hạn cho '{task.title}'.", entity_type="task", entity_id=task.id)

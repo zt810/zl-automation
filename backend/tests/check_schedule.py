@@ -1,0 +1,83 @@
+"""Run from the repo root: .venv/Scripts/python backend/tests/check_schedule.py
+Check: one round per task in the queue, default reminders kept, interval >= queue time."""
+import os, sys, tempfile
+from datetime import datetime, timezone, timedelta
+sys.stdout.reconfigure(encoding="utf-8")
+os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db").replace("\\", "/")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from fastapi.testclient import TestClient
+from app.main import app, reminder_sweep, initialize_system_data
+from app.database import Base, engine, SessionLocal
+from app.models import Account, Group, Task, Outbox, Setting
+from app.task_registry import load_plugins
+
+load_plugins("")
+Base.metadata.create_all(bind=engine)
+db = SessionLocal(); initialize_system_data(db)
+db.add(Account(id="acc", name="A", status="connected"))
+db.flush()
+from app.models import CAM
+db.get(CAM, "fixed-kam-01").account_id = "acc"
+for i in range(2):
+    db.add(Group(id=f"g{i}", external_id=f"ext{i}", name=f"G{i}", account_id="acc", cam_id="fixed-kam-01"))
+db.get(Setting, "auto_send_reminders").value = "true"
+db.get(Setting, "min_send_interval_ms").value = "17000"
+db.commit()
+client = TestClient(app)  # no startup: no background loop, no gateway calls
+now = datetime.now(timezone.utc)
+
+def create(**kw):
+    body = {"title": "T", "distribution_type": "specific", "group_ids": ["g0", "g1"],
+            "deadline": (now + timedelta(hours=1)).isoformat(), **kw}
+    return client.post("/api/tasks", json=body)
+
+def outbox(task_id):
+    s = SessionLocal(); rows = s.query(Outbox).filter(Outbox.task_id == task_id).order_by(Outbox.created_at).all(); s.close()
+    return rows
+
+def send_all(task_id):
+    s = SessionLocal()
+    for o in s.query(Outbox).filter(Outbox.task_id == task_id, Outbox.state.in_(["pending", "approved"])).all(): o.state = "sent"
+    s.commit(); s.close()
+
+def rewind(task_id, seconds):
+    s = SessionLocal(); t = s.get(Task, task_id); d = dict(t.details)
+    for k in ("send_at", "message_schedule_last_queued_at"):
+        if d.get(k): d[k] = (datetime.fromisoformat(d[k]) - timedelta(seconds=seconds)).isoformat()
+    t.details = d; s.commit(); s.close()
+
+# 1. Interval shorter than one queue round (2 groups x 17s = 34s) is rejected.
+r = create(message_count=3, message_interval_seconds=20)
+assert r.status_code == 400 and "34" in r.json()["detail"], r.text
+# 2. Schedule that fits only without queue time is rejected near the deadline.
+r = create(message_count=2, message_interval_seconds=3600 - 10)
+assert r.status_code == 400, r.text
+
+# 3. One round at a time.
+r = create(message_count=3, message_interval_seconds=60); assert r.status_code == 200, r.text
+tid = r.json()["id"]
+reminder_sweep()
+assert [o.purpose for o in outbox(tid)] == ["task_initial"] * 2
+rewind(tid, 600); reminder_sweep()
+assert len(outbox(tid)) == 2, "repeat must wait while the first round is still queued"
+send_all(tid); reminder_sweep()
+purposes = [o.purpose for o in outbox(tid)]
+# Deadline is 1h away: both default reminders are due too, but only one round may enter.
+assert len(purposes) == 4 and purposes[2] == purposes[3], purposes
+send_all(tid); reminder_sweep()
+assert len(outbox(tid)) == 6, [o.purpose for o in outbox(tid)]
+
+# 4. Default reminders still fire for a plain task (message_count=1).
+r = create(); tid = r.json()["id"]
+reminder_sweep(); send_all(tid); reminder_sweep(); send_all(tid); reminder_sweep()
+purposes = {o.purpose for o in outbox(tid)}
+assert {"task_initial", "reminder_due_first", "reminder_due_second"} <= purposes, purposes
+
+# 5. After the deadline, unsent pre-deadline messages are dropped so they cannot block the overdue reminder.
+r = create(); tid = r.json()["id"]
+reminder_sweep()  # initial: pending, never approved
+s = SessionLocal(); t = s.get(Task, tid); t.deadline = now - timedelta(hours=23, minutes=30); s.commit(); s.close()
+reminder_sweep()
+states = {(o.purpose, o.state) for o in outbox(tid)}
+assert ("task_initial", "cancelled") in states and any(p == "reminder_overdue" for p, _ in states), states
+print("OK: all schedule checks passed")

@@ -21,5 +21,4 @@ export const config = {
 
   host: process.env.GATEWAY_HOST ?? "127.0.0.1",
   pollMs: Number(process.env.OUTBOX_POLL_MS ?? 2500),
-  minSendIntervalMs: Math.max(5000, Number(process.env.OUTBOX_MIN_SEND_INTERVAL_MS) || 12000),
 };

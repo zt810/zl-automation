@@ -598,6 +598,21 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db)):
             raise HTTPException(409, "Các KAM đã chọn chưa có nhóm Zalo hoạt động được ánh xạ với tài khoản đang kết nối.")
         raise HTTPException(409, "Nhóm đã chọn không hoạt động hoặc tài khoản Zalo chưa kết nối/thiếu Group ID thật.")
 
+    # The queue sends one message per min_send_interval, so one round of this task (one
+    # message to every target group) needs at least groups x interval to leave the queue.
+    # A shorter task interval would stack rounds in the same groups.
+    min_row = db.get(Setting, "min_send_interval_ms")
+    send_gap_seconds = max(5000, int((min_row.value if min_row else "12000") or "12000")) / 1000
+    round_seconds = int(len(eligible_groups) * send_gap_seconds + 0.999)
+    if message_count > 1:
+        if message_interval_seconds < round_seconds:
+            raise HTTPException(400, f"Khoảng cách giữa các tin phải từ {round_seconds} giây trở lên: hàng gửi cần "
+                                     f"{len(eligible_groups)} nhóm x {send_gap_seconds:g} giây để gửi xong một lượt.")
+        deadline_value = data["deadline"] if data["deadline"].tzinfo else data["deadline"].replace(tzinfo=timezone.utc)
+        if send_at + timedelta(seconds=(message_count - 1) * message_interval_seconds + round_seconds) > deadline_value:
+            raise HTTPException(400, "Lịch gửi không kịp gửi hết trước deadline (đã tính thời gian hàng gửi). "
+                                     "Hãy giảm số tin hoặc rút ngắn khoảng cách.")
+
     target_ids = [group.id for group in eligible_groups]
     first_group = eligible_groups[0]
     details.update({
