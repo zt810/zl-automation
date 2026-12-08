@@ -43,3 +43,10 @@ def load_plugins(module_list: str = ""):
     for module in modules:
         importlib.import_module(module)
     return modules
+
+
+def _s2s_message(data: dict) -> str:
+    from .services.s2s import build_message  # lazy: keeps the registry free of openpyxl at import
+    return build_message(data)
+
+register_task(TaskDefinition("s2s_pricing", "S2S chỉnh giá", "SKU Uncompetitive từ Sheet S2S: nhắc shop chỉnh giá Shopee ≤ TikTok, chụp màn hình xác minh.", "high", _s2s_message))

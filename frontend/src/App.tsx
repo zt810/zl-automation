@@ -3,7 +3,7 @@ import { Activity, AlertCircle, Bell, Bot, ClipboardList, Check, CheckCircle2, C
 import { api, fmtDate, shortDate } from "./lib/api";
 import type { Account, Activity as ActivityItem, CAM, Group, LeadIntake, OutboxItem, Overview, Shop, Task, TaskCreatePayload } from "./types";
 import StatusBadge from "./components/StatusBadge";
-type Page = "overview" | "lead-intake" | "tasks" | "accounts" | "teams" | "groups" | "shops" | "automation" | "auto-replies" | "logs" | "settings";
+type Page = "overview" | "lead-intake" | "tasks" | "s2s" | "accounts" | "teams" | "groups" | "shops" | "automation" | "auto-replies" | "logs" | "settings";
 const localDateTimeValue = (value: string | Date) => { const date = value instanceof Date ? value : new Date(value); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const NAV = [
     {
@@ -11,6 +11,7 @@ const NAV = [
             { id: "overview", label: "Tổng quan", icon: LayoutDashboard },
             { id: "lead-intake", label: "Tiếp nhận Leadẻ", icon: ClipboardList, count: "leads" },
             { id: "tasks", label: "Quản lý nhiệm vụ", icon: ListChecks },
+            { id: "s2s", label: "Nhiệm vụ S2S", icon: FileSpreadsheet },
         ]
     },
     {
@@ -37,6 +38,7 @@ const PAGE_TITLE: Record<Page, {
     overview: { title: "Tổng quan" },
     "lead-intake": { title: "Tiếp nhận yêu cầu Lead" },
     tasks: { title: "Quản lý nhiệm vụ" },
+    s2s: { title: "Nhiệm vụ S2S", subtitle: "Đọc Sheet S2S, lọc SKU Uncompetitive và nhắn shop chỉnh giá theo deadline." },
     accounts: { title: "Tài khoản Zalo" },
     teams: { title: "Đội ngũ KAM" },
     groups: { title: "Nhóm Zalo" },
@@ -55,7 +57,7 @@ function App() {
     const [page, setPage] = useState<Page>(() => {
         try {
             const saved = window.localStorage.getItem("zalo-ops-page");
-            const validPages: Page[] = ["overview", "lead-intake", "tasks", "accounts", "teams", "groups", "shops", "automation", "auto-replies", "logs", "settings"];
+            const validPages: Page[] = ["overview", "lead-intake", "tasks", "s2s", "accounts", "teams", "groups", "shops", "automation", "auto-replies", "logs", "settings"];
             return validPages.includes(saved as Page) ? saved as Page : "overview";
         } catch { return "overview"; }
     });
@@ -172,6 +174,7 @@ function App() {
             <LoaderCircle className="mr-2 animate-spin" size={18}/>Đang tải dữ liệu vận hành...</div> : (<>
               {page === "overview" && <OverviewPage overview={overview} tasks={tasks} logs={logs} setPage={setPage}/>}
               {page === "lead-intake" && <LeadIntakePage intakes={leadIntakes} groups={groups} shops={shops} onRefresh={() => refresh(true)} notify={notify}/>}
+              {page === "s2s" && <S2SPage groups={groups} onRefresh={() => refresh(true)} notify={notify} openTasks={() => setPage("tasks")}/>}
               {page === "tasks" && <TasksPage tasks={tasks} cams={cams} groups={groups} shops={shops} onRefresh={() => refresh(true)} notify={notify}/>}
               {page === "accounts" && <AccountsPage accounts={accounts} onRefresh={() => refresh(true)} notify={notify}/>}
               {page === "teams" && <TeamsPage cams={cams} accounts={accounts} onRefresh={() => refresh(true)} notify={notify}/>}
@@ -600,6 +603,80 @@ function TasksPage({ tasks, cams, groups, shops, onRefresh, notify }: {
     {active && <TaskDetailDrawer task={active} onClose={() => setActive(null)} onUpdated={() => { setActive(null); onRefresh(); notify("Đã cập nhật nhiệm vụ."); }} notify={notify}/>}
   </div>;
 }
+type S2SItem = { item: string; model: string; shp_price: number | null; tts_price: number | null };
+type S2SShopRow = { shop: string; group_id: string | null; items: S2SItem[] };
+const vnd = (value: number | null) => value == null ? "—" : `${value.toLocaleString("vi-VN")}đ`;
+function S2SPage({ groups, onRefresh, notify, openTasks }: {
+    groups: Group[];
+    onRefresh: () => void;
+    notify: (m: string, t?: "success" | "error" | "info") => void;
+    openTasks: () => void;
+}) {
+    const [sheetUrl, setSheetUrl] = useState("");
+    const [file, setFile] = useState<File | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [preview, setPreview] = useState<{ shops: S2SShopRow[]; warnings: string[]; total_rows: number; uncompetitive: number } | null>(null);
+    const [deadline, setDeadline] = useState(() => localDateTimeValue(new Date(Date.now() + 2 * 86400000)));
+    const [count, setCount] = useState("1");
+    const [interval, setIntervalSec] = useState("86400");
+    const targets = groups.filter(g => g.is_active && !g.is_lead_source && g.cam_id && g.account_id);
+    const read = async () => {
+        const data = new FormData();
+        if (file) data.append("file", file); else data.append("sheet_url", sheetUrl);
+        setBusy(true);
+        try { const r = await api.post("/s2s/preview", data); setPreview(r.data); }
+        catch (e) { notify((e as Error).message, "error"); setPreview(null); }
+        finally { setBusy(false); }
+    };
+    const setGroup = (index: number, groupId: string) => setPreview(p => p && ({ ...p, shops: p.shops.map((s, i) => i === index ? { ...s, group_id: groupId || null } : s) }));
+    const ready = preview?.shops.filter(s => s.group_id) ?? [];
+    const create = async () => {
+        if (!ready.length) { notify("Chọn nhóm Zalo cho ít nhất một shop.", "error"); return; }
+        setBusy(true);
+        try {
+            const r = await api.post("/s2s/tasks", { shops: ready, deadline: new Date(deadline).toISOString(), message_count: Math.max(1, Number(count) || 1), message_interval_seconds: Math.max(5, Number(interval) || 86400), source: file?.name || sheetUrl });
+            const failed = r.data.failed as { shop: string; error: string }[];
+            notify(`Đã tạo ${r.data.created.length} nhiệm vụ S2S${failed.length ? `; lỗi ${failed.length}: ${failed.map(f => `${f.shop} (${f.error})`).join(", ")}` : ""}. Tin đầu nằm trong Automation & Queue chờ duyệt.`, failed.length ? "error" : "success");
+            onRefresh();
+            if (!failed.length) { setPreview(null); openTasks(); }
+        }
+        catch (e) { notify((e as Error).message, "error"); }
+        finally { setBusy(false); }
+    };
+    return <div className="space-y-4">
+    <div className="panel p-5">
+      <SectionHeading title="1. Nguồn dữ liệu S2S" subtitle="Dán link Google Sheet (chia sẻ: Bất kỳ ai có đường liên kết đều xem được) hoặc tải file CSV/XLSX. Hệ thống tự tìm cột Price comp status và lọc SKU Uncompetitive."/>
+      <div className="grid gap-3 md:grid-cols-[1fr_auto_auto] md:items-end">
+        <div><label className="form-label">Link Google Sheet (tab chứa dữ liệu SKU)</label><input className="field" placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=..." value={sheetUrl} onChange={e => { setSheetUrl(e.target.value); setFile(null); }}/></div>
+        <div><label className="form-label">Hoặc file</label><input type="file" accept=".csv,.xlsx" className="field" onChange={e => { setFile(e.target.files?.[0] ?? null); }}/></div>
+        <button className="btn-primary" onClick={read} disabled={busy || (!file && !sheetUrl.trim())}>{busy ? <LoaderCircle size={14} className="animate-spin"/> : <FileSpreadsheet size={14}/>} Đọc Sheet</button>
+      </div>
+    </div>{preview && <div className="panel p-5">
+      <SectionHeading title="2. SKU Uncompetitive theo shop" subtitle={`${preview.uncompetitive} SKU Uncompetitive / ${preview.total_rows} dòng dữ liệu · ${preview.shops.length} shop`}/>{preview.warnings.map(w => <p key={w} className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{w}</p>)}{preview.shops.length === 0 && <EmptyState title="Không có SKU Uncompetitive" description="Tất cả SKU trong Sheet đã Competitive."/>}
+      <div className="space-y-3">{preview.shops.map((s, index) => <div key={s.shop} className="rounded-xl border border-slate-200 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm font-bold text-slate-900">{s.shop} <span className="ml-2 badge bg-rose-50 text-rose-700">{s.items.length} SKU</span></p>
+            <select className="field max-w-xs" value={s.group_id ?? ""} onChange={e => setGroup(index, e.target.value)}>
+              <option value="">Chọn nhóm Zalo nhận (bỏ qua shop này)</option>{targets.map(g => <option key={g.id} value={g.id}>{g.name} · {g.cam_name}</option>)}</select>
+          </div>
+          <table className="mt-3 w-full text-left text-xs"><thead><tr className="text-slate-400"><th className="py-1">Sản phẩm</th><th>Phân loại</th><th className="text-right">Giá Shopee</th><th className="text-right">Giá TikTok</th></tr></thead>
+            <tbody>{s.items.slice(0, 10).map((item, i) => <tr key={i} className="border-t border-slate-100"><td className="py-1.5 pr-2">{item.item || "—"}</td><td>{item.model || "—"}</td><td className="text-right font-semibold text-rose-600">{vnd(item.shp_price)}</td><td className="text-right">{vnd(item.tts_price)}</td></tr>)}</tbody></table>{s.items.length > 10 && <p className="mt-1 text-[11px] text-slate-400">... và {s.items.length - 10} SKU khác (đều có trong tin nhắn).</p>}
+        </div>)}</div>
+    </div>}{preview && preview.shops.length > 0 && <div className="panel p-5">
+      <SectionHeading title="3. Deadline và lịch nhắc" subtitle="Mỗi shop thành một nhiệm vụ S2S. Tin đầu chờ duyệt trong Automation & Queue; nhắc trước hạn và quá hạn chạy tự động như nhiệm vụ thường."/>
+      <div className="grid gap-3 md:grid-cols-3">
+        <div><label className="form-label">Deadline</label><input type="datetime-local" className="field" value={deadline} onChange={e => setDeadline(e.target.value)}/></div>
+        <div><label className="form-label">Số tin nhắn (gồm tin đầu)</label><input type="number" min={1} className="field" value={count} onChange={e => setCount(e.target.value)}/></div>
+        <div><label className="form-label">Khoảng cách giữa các tin (giây)</label><input type="number" min={5} className="field" value={interval} onChange={e => setIntervalSec(e.target.value)}/></div>
+      </div>
+      <div className="mt-4 flex items-center justify-between gap-3 border-t border-slate-100 pt-4">
+        <p className="text-xs text-slate-500">{ready.length}/{preview.shops.length} shop đã chọn nhóm nhận.</p>
+        <button className="btn-primary" onClick={create} disabled={busy || !ready.length}>{busy ? <LoaderCircle size={14} className="animate-spin"/> : <Check size={14}/>} Tạo {ready.length} nhiệm vụ S2S</button>
+      </div>
+    </div>}
+  </div>;
+}
+
 function PriorityBadge({ priority }: {
     priority: string;
 }) {

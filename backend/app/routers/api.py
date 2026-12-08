@@ -2,14 +2,14 @@ from __future__ import annotations
 import uuid, shutil, json, re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Query
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func
 import httpx
 from ..database import get_db
 from ..models import Account, CAM, Group, Shop, Task, TaskIntake, Conversation, Message, Outbox, ActivityLog, Setting
-from ..schemas import AccountCreate, CamPatch, ShopCreate, TaskCreate, TaskPatch, LeadIntakeConvert, OutboxCreate, InboundEvent, GatewayAccountStatus, GatewayResult, GoogleSyncRequest
+from ..schemas import AccountCreate, CamPatch, ShopCreate, TaskCreate, TaskPatch, LeadIntakeConvert, OutboxCreate, InboundEvent, GatewayAccountStatus, GatewayResult, GoogleSyncRequest, S2SCreate
 from ..config import settings
 from ..task_registry import list_task_types, get_task_type
 from ..services.logging import log
@@ -22,6 +22,8 @@ from ..services.auto_reply_importer import (
     parse_auto_reply_rules_file,
 )
 from ..services.lead_intake import classify_lead_message
+from ..services.s2s import S2SError, find_uncompetitive, google_csv_url, read_table
+from zoneinfo import ZoneInfo
 from ..services.google_services import sync_sheet_rows, update_sheet_status, upload_drive_file
 
 router = APIRouter(prefix="/api")
@@ -1229,6 +1231,66 @@ def google_sync(payload: GoogleSyncRequest, db: Session = Depends(get_db)):
     log(db, "sheets.synced", f"Google Sheets sync: nhập mới {imported}, cập nhật {updated} task.")
     db.commit()
     return {"imported": imported, "updated": updated, "rows": len(rows), "columns": headers}
+
+
+@router.post("/s2s/preview")
+async def s2s_preview(sheet_url: str = Form(""), file: UploadFile | None = File(None), db: Session = Depends(get_db)):
+    """Read the S2S sheet (public Google Sheets link or uploaded CSV/XLSX), group Uncompetitive SKUs by shop."""
+    try:
+        if file is not None and file.filename:
+            content = await file.read(MAX_IMPORT_FILE_BYTES + 1); filename = file.filename
+        elif sheet_url.strip():
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+                response = await client.get(google_csv_url(sheet_url))
+            if response.status_code != 200:
+                raise S2SError("Không tải được Sheet: hãy chia sẻ ở chế độ 'Bất kỳ ai có đường liên kết đều xem được', hoặc tải file lên.")
+            content, filename = response.content, "sheet.csv"
+        else:
+            raise S2SError("Dán link Google Sheet hoặc chọn file CSV/XLSX.")
+        shops, warnings, total = find_uncompetitive(read_table(filename, content))
+    except S2SError as error:
+        raise HTTPException(400, str(error)) from error
+    except httpx.RequestError as error:
+        raise HTTPException(502, f"Không kết nối được Google Sheets: {error}") from error
+    finally:
+        if file is not None: await file.close()
+    # Suggest the target group: a registered shop with that name, else a Zalo group with that name.
+    groups = db.query(Group).filter(Group.is_active == True, Group.is_lead_source == False).all()
+    by_group_name = {g.name.casefold(): g.id for g in groups}
+    active_ids = {g.id for g in groups}
+    for entry in shops:
+        key = entry["shop"].casefold()
+        shop = db.query(Shop).filter(func.lower(Shop.name) == key).first()
+        entry["group_id"] = shop.group_id if shop and shop.group_id in active_ids else by_group_name.get(key)
+    return {"shops": shops, "warnings": warnings, "total_rows": total,
+            "uncompetitive": sum(len(s["items"]) for s in shops)}
+
+
+@router.post("/s2s/tasks")
+def s2s_create_tasks(payload: S2SCreate, db: Session = Depends(get_db)):
+    """One S2S task per shop; reuses the task engine (queue, schedule, reminders, evidence)."""
+    created, failed = [], []
+    for entry in payload.shops:
+        details = {"s2s_shop": entry.shop, "s2s_items": [item.model_dump() for item in entry.items],
+                   "s2s_source": payload.source, "deadline_text": _local_time_text(payload.deadline)}
+        task_payload = TaskCreate(
+            title=f"S2S chỉnh giá - {entry.shop}", task_type="s2s_pricing", distribution_type="specific",
+            group_ids=[entry.group_id], deadline=payload.deadline, priority="high",
+            description=f"{len(entry.items)} SKU Uncompetitive cần chỉnh giá Shopee ≤ TikTok.",
+            message_count=payload.message_count, message_interval_seconds=payload.message_interval_seconds,
+            details=details,
+        )
+        try:
+            created.append(create_task(task_payload, db))
+        except HTTPException as error:
+            db.rollback()
+            failed.append({"shop": entry.shop, "error": error.detail})
+    return {"created": created, "failed": failed}
+
+
+def _local_time_text(value: datetime) -> str:
+    value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ZoneInfo(settings.timezone)).strftime("%d/%m/%Y %H:%M")
 
 
 # The following routes are private to the local Node gateway. Keep gateway bound to loopback.

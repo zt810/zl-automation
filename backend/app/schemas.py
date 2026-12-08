@@ -98,3 +98,21 @@ class GoogleSyncRequest(BaseModel):
     spreadsheet_id: str
     range: str = "Tasks!A1:Z"
 
+
+class S2SItem(BaseModel):
+    item: str = Field(default="", max_length=200)
+    model: str = Field(default="", max_length=120)
+    shp_price: int | None = None
+    tts_price: int | None = None
+
+class S2SShop(BaseModel):
+    shop: str = Field(max_length=180)
+    group_id: str
+    items: list[S2SItem] = Field(min_length=1, max_length=500)
+
+class S2SCreate(BaseModel):
+    shops: list[S2SShop] = Field(min_length=1, max_length=300)
+    deadline: datetime
+    message_count: int = Field(default=1, ge=1, le=10000)
+    message_interval_seconds: int = Field(default=86400, ge=5, le=2592000)
+    source: str = Field(default="", max_length=500)
