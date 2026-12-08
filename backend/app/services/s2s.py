@@ -35,8 +35,8 @@ class S2SError(ValueError):
     pass
 
 
-def google_csv_url(url: str) -> str:
-    """Turn a Google Sheets link into its CSV export URL (sheet must be shared "anyone with the link")."""
+def sheet_ref(url: str) -> tuple[str, str]:
+    """(spreadsheet id, gid) of a Google Sheets link; gid is "" when the link names no tab."""
     parsed = urlparse(url.strip())
     if parsed.scheme != "https" or parsed.hostname != "docs.google.com":
         raise S2SError("Chỉ hỗ trợ link Google Sheets (https://docs.google.com/spreadsheets/...).")
@@ -44,8 +44,13 @@ def google_csv_url(url: str) -> str:
     if not match:
         raise S2SError("Link không chứa ID của Google Sheet.")
     gid_match = re.search(r"gid=(\d+)", url)  # in the query or the #fragment
-    gid = gid_match.group(1) if gid_match else ""
-    return f"https://docs.google.com/spreadsheets/d/{match.group(1)}/export?format=csv" + (f"&gid={gid}" if gid else "")
+    return match.group(1), gid_match.group(1) if gid_match else ""
+
+
+def google_csv_url(url: str) -> str:
+    """CSV export URL of a Google Sheets link (sheet must be shared "anyone with the link")."""
+    sheet_id, gid = sheet_ref(url)
+    return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv" + (f"&gid={gid}" if gid else "")
 
 
 def read_table(filename: str, content: bytes) -> list[list[Any]]:
@@ -82,7 +87,8 @@ def _price(value: Any) -> int | None:
 
 
 def find_uncompetitive(table: list[list[Any]]) -> tuple[list[dict[str, Any]], list[str], int]:
-    """Return (shops, warnings, total SKU rows). Each shop: {"shop": name, "items": [...]}."""
+    """Return (shops, warnings, total SKU rows).
+    Each shop: {"shop", "items", "status_col", "item_col"}; each item keeps its sheet row number."""
     header_index, columns = None, {}
     for index, row in enumerate(table[:HEADER_SCAN_ROWS]):
         names = [_normalize_header(cell) for cell in row]
@@ -99,7 +105,7 @@ def find_uncompetitive(table: list[list[Any]]) -> tuple[list[dict[str, Any]], li
     cell = lambda row, key: (row[columns[key]] if columns[key] is not None and columns[key] < len(row) else None)
     shops: dict[str, list[dict[str, Any]]] = {}
     total = 0
-    for row in table[header_index + 1:]:
+    for row_number, row in enumerate(table[header_index + 1:], start=header_index + 2):
         if not any(str(value or "").strip() for value in row):
             continue
         total += 1
@@ -113,8 +119,56 @@ def find_uncompetitive(table: list[list[Any]]) -> tuple[list[dict[str, Any]], li
                 "model": str(cell(row, "model") or "").strip()[:120],
                 "shp_price": _price(cell(row, "shp_price")),
                 "tts_price": _price(cell(row, "tts_price")),
+                "row": row_number,
             })
-    return [{"shop": name, "items": items} for name, items in shops.items()], warnings, total
+    return [{"shop": name, "items": items, "status_col": columns["status"], "item_col": columns["item"]}
+            for name, items in shops.items()], warnings, total
+
+
+def _column_letter(index: int) -> str:
+    letters, n = "", index + 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def mark_competitive(sheet_url: str, status_col: int, item_col: int | None, items: list[dict[str, Any]], service=None) -> tuple[int, list[str]]:
+    """Write "Competitive" into the status cell of each SKU row (service account needs Editor access).
+    A row is skipped when it no longer holds that Uncompetitive SKU (rows moved since the sheet was
+    read) or when the status cell is a formula, so the operator's sheet is never overwritten blindly."""
+    if service is None:
+        from googleapiclient.discovery import build
+        from .google_services import _credentials
+        service = build("sheets", "v4", credentials=_credentials(), cache_discovery=False)
+    sheet_id, gid = sheet_ref(sheet_url)
+    tabs = service.spreadsheets().get(spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)").execute()["sheets"]
+    tab = next((t["properties"]["title"] for t in tabs if gid in ("", str(t["properties"]["sheetId"]))), None)
+    if tab is None:
+        raise S2SError(f"Không thấy tab gid={gid} trong Google Sheet.")
+    prefix = "'" + tab.replace("'", "''") + "'!"
+    items = [item for item in items if item.get("row")]
+    if not items:
+        return 0, []
+    found = service.spreadsheets().values().batchGet(
+        spreadsheetId=sheet_id, ranges=[f"{prefix}{item['row']}:{item['row']}" for item in items], valueRenderOption="FORMULA",
+    ).execute().get("valueRanges", [])
+    data, skipped = [], []
+    for item, value_range in zip(items, found):
+        cells = (value_range.get("values") or [[]])[0]
+        text = lambda index: str(cells[index]) if index is not None and index < len(cells) else ""
+        status, label = text(status_col), f"dòng {item['row']} ({item.get('item') or 'SKU'})"
+        if _normalize_header(status) == "competitive":
+            continue
+        if status.startswith("="):
+            skipped.append(f"{label}: ô trạng thái là công thức")
+        elif _normalize_header(status) != "uncompetitive" or (item_col is not None and text(item_col).strip()[:200] != item.get("item")):
+            skipped.append(f"{label}: dữ liệu trên Sheet đã đổi")
+        else:
+            data.append({"range": f"{prefix}{_column_letter(status_col)}{item['row']}", "values": [["Competitive"]]})
+    if data:
+        service.spreadsheets().values().batchUpdate(spreadsheetId=sheet_id, body={"valueInputOption": "USER_ENTERED", "data": data}).execute()
+    return len(data), skipped
 
 
 def _money(value: Any) -> str:

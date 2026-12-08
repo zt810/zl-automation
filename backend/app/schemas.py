@@ -104,11 +104,14 @@ class S2SItem(BaseModel):
     model: str = Field(default="", max_length=120)
     shp_price: int | None = None
     tts_price: int | None = None
+    row: int | None = None
 
 class S2SShop(BaseModel):
     shop: str = Field(max_length=180)
     group_id: str
     items: list[S2SItem] = Field(min_length=1, max_length=500)
+    status_col: int | None = None
+    item_col: int | None = None
 
 class S2SCreate(BaseModel):
     shops: list[S2SShop] = Field(min_length=1, max_length=300)

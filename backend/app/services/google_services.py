@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from ..config import settings
 
@@ -9,6 +10,13 @@ def _credentials():
     if not path or not Path(path).exists():
         raise RuntimeError("Chưa cấu hình GOOGLE_SERVICE_ACCOUNT_FILE hoặc file không tồn tại.")
     return service_account.Credentials.from_service_account_file(path, scopes=SCOPES)
+
+def service_account_email() -> str:
+    """Email the operator shares the Sheet with (Editor), or "" when no service account is configured."""
+    try:
+        return json.loads(Path(settings.google_service_account_file).read_text(encoding="utf-8")).get("client_email", "")
+    except (OSError, ValueError):
+        return ""
 
 def sync_sheet_rows(spreadsheet_id: str, range_name: str):
     from googleapiclient.discovery import build

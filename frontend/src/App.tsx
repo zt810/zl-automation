@@ -615,7 +615,7 @@ function S2SPage({ groups, onRefresh, notify, openTasks }: {
     const [sheetUrl, setSheetUrl] = useState("");
     const [file, setFile] = useState<File | null>(null);
     const [busy, setBusy] = useState(false);
-    const [preview, setPreview] = useState<{ shops: S2SShopRow[]; warnings: string[]; total_rows: number; uncompetitive: number } | null>(null);
+    const [preview, setPreview] = useState<{ shops: S2SShopRow[]; warnings: string[]; total_rows: number; uncompetitive: number; service_account: string } | null>(null);
     const [deadline, setDeadline] = useState(() => localDateTimeValue(new Date(Date.now() + 2 * 86400000)));
     const [count, setCount] = useState("1");
     const [interval, setIntervalSec] = useState("86400");
@@ -652,7 +652,7 @@ function S2SPage({ groups, onRefresh, notify, openTasks }: {
         <button className="btn-primary" onClick={read} disabled={busy || (!file && !sheetUrl.trim())}>{busy ? <LoaderCircle size={14} className="animate-spin"/> : <FileSpreadsheet size={14}/>} Đọc Sheet</button>
       </div>
     </div>{preview && <div className="panel p-5">
-      <SectionHeading title="2. SKU Uncompetitive theo shop" subtitle={`${preview.uncompetitive} SKU Uncompetitive / ${preview.total_rows} dòng dữ liệu · ${preview.shops.length} shop`}/>{preview.warnings.map(w => <p key={w} className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{w}</p>)}{preview.shops.length === 0 && <EmptyState title="Không có SKU Uncompetitive" description="Tất cả SKU trong Sheet đã Competitive."/>}
+      <SectionHeading title="2. SKU Uncompetitive theo shop" subtitle={`${preview.uncompetitive} SKU Uncompetitive / ${preview.total_rows} dòng dữ liệu · ${preview.shops.length} shop`}/>{preview.warnings.map(w => <p key={w} className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{w}</p>)}{!file && sheetUrl.trim() && <p className={`mb-3 rounded-lg px-3 py-2 text-xs ${preview.service_account ? "bg-emerald-50 text-emerald-800" : "bg-slate-50 text-slate-600"}`}>{preview.service_account ? <>Khi nhiệm vụ chuyển <b>Hoàn thành</b>, hệ thống tự ghi "Competitive" vào cột Price comp status của từng SKU. Chia sẻ Sheet quyền <b>Người chỉnh sửa</b> cho <b className="select-all">{preview.service_account}</b>.</> : "Chưa cấu hình service account Google (GOOGLE_SERVICE_ACCOUNT_FILE) nên chưa tự ghi Competitive vào Sheet."}</p>}{preview.shops.length === 0 && <EmptyState title="Không có SKU Uncompetitive" description="Tất cả SKU trong Sheet đã Competitive."/>}
       <div className="space-y-3">{preview.shops.map((s, index) => <div key={s.shop} className="rounded-xl border border-slate-200 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm font-bold text-slate-900">{s.shop} <span className="ml-2 badge bg-rose-50 text-rose-700">{s.items.length} SKU</span></p>

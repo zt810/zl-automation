@@ -22,9 +22,9 @@ from ..services.auto_reply_importer import (
     parse_auto_reply_rules_file,
 )
 from ..services.lead_intake import classify_lead_message
-from ..services.s2s import S2SError, find_uncompetitive, google_csv_url, read_table
+from ..services.s2s import S2SError, find_uncompetitive, google_csv_url, mark_competitive, read_table, sheet_ref
 from zoneinfo import ZoneInfo
-from ..services.google_services import sync_sheet_rows, update_sheet_status, upload_drive_file
+from ..services.google_services import service_account_email, sync_sheet_rows, update_sheet_status, upload_drive_file
 
 router = APIRouter(prefix="/api")
 
@@ -776,6 +776,15 @@ def patch_task(task_id: str, payload: TaskPatch, db: Session = Depends(get_db)):
         except Exception as exc:
             log(db, "sheets.sync_failed", f"Không cập nhật được Google Sheets: {exc}", "warning", "task", item.id)
             db.commit()
+    sheet = (item.details or {}).get("s2s_sheet") if item.task_type == "s2s_pricing" else None
+    if sheet and item.status == "completed" and old_status != "completed":
+        try:
+            written, skipped = mark_competitive(sheet["url"], sheet["status_col"], sheet.get("item_col"), item.details.get("s2s_items") or [])
+            log(db, "s2s.sheet_updated", f"S2S '{item.title}': đã ghi Competitive cho {written} SKU trên Google Sheet."
+                + (f" Bỏ qua {len(skipped)}: {'; '.join(skipped)}." if skipped else ""), "warning" if skipped else "info", "task", item.id)
+        except Exception as exc:
+            log(db, "s2s.sheet_failed", f"S2S '{item.title}': không ghi được Competitive lên Google Sheet: {exc}", "warning", "task", item.id)
+        db.commit()
     return _task(item, db)
 
 
@@ -1263,16 +1272,20 @@ async def s2s_preview(sheet_url: str = Form(""), file: UploadFile | None = File(
         shop = db.query(Shop).filter(func.lower(Shop.name) == key).first()
         entry["group_id"] = shop.group_id if shop and shop.group_id in active_ids else by_group_name.get(key)
     return {"shops": shops, "warnings": warnings, "total_rows": total,
-            "uncompetitive": sum(len(s["items"]) for s in shops)}
+            "uncompetitive": sum(len(s["items"]) for s in shops), "service_account": service_account_email()}
 
 
 @router.post("/s2s/tasks")
 def s2s_create_tasks(payload: S2SCreate, db: Session = Depends(get_db)):
     """One S2S task per shop; reuses the task engine (queue, schedule, reminders, evidence)."""
     created, failed = [], []
+    try: sheet_ref(payload.source); from_google = True
+    except S2SError: from_google = False  # uploaded file: nothing to write back
     for entry in payload.shops:
         details = {"s2s_shop": entry.shop, "s2s_items": [item.model_dump() for item in entry.items],
                    "s2s_source": payload.source, "deadline_text": _local_time_text(payload.deadline)}
+        if from_google and entry.status_col is not None:
+            details["s2s_sheet"] = {"url": payload.source, "status_col": entry.status_col, "item_col": entry.item_col}
         task_payload = TaskCreate(
             title=f"S2S chỉnh giá - {entry.shop}", task_type="s2s_pricing", distribution_type="specific",
             group_ids=[entry.group_id], deadline=payload.deadline, priority="high",
