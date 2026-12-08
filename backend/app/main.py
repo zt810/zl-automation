@@ -337,10 +337,23 @@ def reminder_sweep():
                 continue
             # Default reminders (2 before the deadline, 1 after) apply to every task; the custom
             # message_count schedule adds to them. They share the one-round-at-a-time rule.
-            for marker, hours in (("first", first_h), ("second", second_h)):
+            try: start = _as_utc(datetime.fromisoformat(details["send_at"]))
+            except (KeyError, TypeError, ValueError): start = _as_utc(task.created_at)
+            milestones = [(marker, deadline - timedelta(hours=hours)) for marker, hours in (("first", first_h), ("second", second_h))]
+            for marker, due_at in milestones:
                 key = f"reminder_{marker}_queued"
-                due_at = deadline - timedelta(hours=hours)
-                if now >= due_at and now < deadline and not details.get(key) and not in_flight:
+                hours = first_h if marker == "first" else second_h
+                if details.get(key): continue
+                # A milestone that had already passed when the first message went out is skipped:
+                # reminding right after the request itself is just a duplicate.
+                # A milestone overtaken by a later one that is also due is skipped too, so the shop
+                # gets one reminder ("còn khoảng 2 giờ") instead of two in a row.
+                skip = ("before_first_message" if due_at <= start
+                        else "superseded" if any(later > due_at and now >= later for _, later in milestones) else "")
+                if skip:
+                    details[key] = True; details[f"reminder_{marker}_skipped"] = skip
+                    continue
+                if now >= due_at and now < deadline and not in_flight:
                     created = _queue_task_message(db, task, now, reminder_key=f"due_{marker}", auto_send=auto_send)
                     in_flight = in_flight or created > 0
                     details[key] = True; details[f"reminder_{marker}_queued_at"] = now.isoformat()

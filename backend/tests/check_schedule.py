@@ -53,30 +53,47 @@ assert r.status_code == 400 and "34" in r.json()["detail"], r.text
 r = create(message_count=2, message_interval_seconds=3600 - 10)
 assert r.status_code == 400, r.text
 
-# 3. One round at a time.
-r = create(message_count=3, message_interval_seconds=60); assert r.status_code == 200, r.text
+# 3. One round at a time (deadline 2 days away, so no default reminder is due yet).
+r = create(message_count=3, message_interval_seconds=60, deadline=(now + timedelta(hours=48)).isoformat())
+assert r.status_code == 200, r.text
 tid = r.json()["id"]
 reminder_sweep()
 assert [o.purpose for o in outbox(tid)] == ["task_initial"] * 2
 rewind(tid, 600); reminder_sweep()
 assert len(outbox(tid)) == 2, "repeat must wait while the first round is still queued"
 send_all(tid); reminder_sweep()
-purposes = [o.purpose for o in outbox(tid)]
-# Deadline is 1h away: both default reminders are due too, but only one round may enter.
-assert len(purposes) == 4 and purposes[2] == purposes[3], purposes
-send_all(tid); reminder_sweep()
-assert len(outbox(tid)) == 6, [o.purpose for o in outbox(tid)]
+assert [o.purpose for o in outbox(tid)][2:] == ["task_repeat_001"] * 2, [o.purpose for o in outbox(tid)]
+send_all(tid); rewind(tid, 100); reminder_sweep()
+assert [o.purpose for o in outbox(tid)][4:] == ["task_repeat_002"] * 2, [o.purpose for o in outbox(tid)]
 
-# 4. Default reminders still fire for a plain task (message_count=1).
-r = create(); tid = r.json()["id"]
-reminder_sweep(); send_all(tid); reminder_sweep(); send_all(tid); reminder_sweep()
-purposes = {o.purpose for o in outbox(tid)}
-assert {"task_initial", "reminder_due_first", "reminder_due_second"} <= purposes, purposes
+def task_started(hours_ago, deadline_in):
+    """A task whose first message went out hours_ago, with the deadline deadline_in from now."""
+    tid = create(deadline=(now + timedelta(hours=48)).isoformat()).json()["id"]
+    reminder_sweep(); send_all(tid)
+    s = SessionLocal(); t = s.get(Task, tid); d = dict(t.details)
+    d["send_at"] = (now - timedelta(hours=hours_ago)).isoformat(); t.details = d
+    t.created_at = now - timedelta(hours=hours_ago); t.deadline = now + deadline_in
+    s.commit(); s.close()
+    reminder_sweep(); send_all(tid); reminder_sweep()
+    s = SessionLocal(); details = dict(s.get(Task, tid).details); s.close()
+    return [o.purpose for o in outbox(tid) if o.purpose.startswith("reminder")], details, tid
+
+# 4a. Only the first milestone (24h) is due: one reminder.
+reminders, _, _ = task_started(30, timedelta(hours=3))
+assert reminders == ["reminder_due_first"] * 2, reminders
+# 4b. Both milestones are due at once (e.g. the server was down): only the later one is sent.
+reminders, details, tid = task_started(30, timedelta(hours=1))
+assert reminders == ["reminder_due_second"] * 2 and details["reminder_first_skipped"] == "superseded", (reminders, details)
 # Reminder text shows the deadline in local time (Asia/Ho_Chi_Minh, UTC+7) and the real time left.
 from zoneinfo import ZoneInfo
 local = (now + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).strftime("%d/%m/%Y %H:%M")
 reminder = next(o.content for o in outbox(tid) if o.purpose == "reminder_due_second")
 assert local in reminder and ("còn khoảng 59 phút" in reminder or "còn khoảng 1 giờ" in reminder), reminder
+# 4c. Task created 1 hour before its deadline: both milestones passed before the first
+# message, so no reminder follows the request right away.
+r = create(); tid = r.json()["id"]
+reminder_sweep(); send_all(tid); reminder_sweep(); send_all(tid); reminder_sweep()
+assert [o.purpose for o in outbox(tid)] == ["task_initial"] * 2, [o.purpose for o in outbox(tid)]
 
 # 5. After the deadline, unsent pre-deadline messages are dropped so they cannot block the overdue reminder.
 r = create(); tid = r.json()["id"]
