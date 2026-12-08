@@ -1,7 +1,7 @@
 """Rule-based Vietnamese Lead parser. Suggestions are reviewed by an operator."""
 from __future__ import annotations
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -68,4 +68,6 @@ def classify_lead_message(content: str, sender_name: str = "") -> dict[str, Any]
             if candidate and candidate.lower() not in {"này", "đó", "shop"}: shop_name = candidate[:180]; break
     platform = next((name for key,name in (("shopee","Shopee"),("tiktok","TikTok Shop"),("lazada","Lazada")) if key in low), "")
     deadline = _deadline(text)
+    if deadline:  # SQLite drops the offset, and every stored time is read back as UTC
+        deadline = deadline.astimezone(timezone.utc)
     return {"suggested_title": title or f"Yêu cầu mới từ {sender_name or 'nhóm Lead'}", "suggested_task_type": kind, "suggested_priority": priority, "suggested_shop_name": shop_name, "suggested_platform": platform, "suggested_deadline": deadline}

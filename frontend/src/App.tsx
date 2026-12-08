@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, AlertCircle, Bell, Bot, ClipboardList, Check, CheckCircle2, Clock3, CloudUpload, ExternalLink, FileImage, FileSpreadsheet, Filter, Hash, Inbox, LayoutDashboard, ListChecks, LoaderCircle, LogOut, MessageCircle, MessageSquare, Plus, RefreshCw, Search, Settings, ShoppingBag, Users, Workflow, X, Smartphone, HardDriveUpload, Menu, Moon, Sun, Trash2, } from "lucide-react";
-import { api, fmtDate, shortDate } from "./lib/api";
+import { api, apiDate, fmtDate, shortDate } from "./lib/api";
 import type { Account, Activity as ActivityItem, CAM, Group, LeadIntake, OutboxItem, Overview, Shop, Task, TaskCreatePayload } from "./types";
 import StatusBadge from "./components/StatusBadge";
 type Page = "overview" | "lead-intake" | "tasks" | "s2s" | "accounts" | "teams" | "groups" | "shops" | "automation" | "auto-replies" | "logs" | "settings";
-const localDateTimeValue = (value: string | Date) => { const date = value instanceof Date ? value : new Date(value); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+const localDateTimeValue = (value: string | Date) => { const date = value instanceof Date ? value : apiDate(value); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const NAV = [
     {
         label: "WORKSPACE", items: [
