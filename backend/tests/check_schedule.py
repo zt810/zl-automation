@@ -72,6 +72,11 @@ r = create(); tid = r.json()["id"]
 reminder_sweep(); send_all(tid); reminder_sweep(); send_all(tid); reminder_sweep()
 purposes = {o.purpose for o in outbox(tid)}
 assert {"task_initial", "reminder_due_first", "reminder_due_second"} <= purposes, purposes
+# Reminder text shows the deadline in local time (Asia/Ho_Chi_Minh, UTC+7) and the real time left.
+from zoneinfo import ZoneInfo
+local = (now + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).strftime("%d/%m/%Y %H:%M")
+reminder = next(o.content for o in outbox(tid) if o.purpose == "reminder_due_second")
+assert local in reminder and ("còn khoảng 59 phút" in reminder or "còn khoảng 1 giờ" in reminder), reminder
 
 # 5. After the deadline, unsent pre-deadline messages are dropped so they cannot block the overdue reminder.
 r = create(); tid = r.json()["id"]

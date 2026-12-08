@@ -3,6 +3,7 @@ import uuid
 import asyncio
 import json
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -163,6 +164,26 @@ def initialize_system_data(db: Session):
     db.commit()
 
 
+def _as_utc(value: datetime) -> datetime:
+    # SQLite returns naive datetimes; they are stored in UTC.
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _local_deadline(deadline: datetime | None) -> str:
+    if not deadline: return "—"
+    return _as_utc(deadline).astimezone(ZoneInfo(settings.timezone)).strftime("%d/%m/%Y %H:%M")
+
+
+def _time_left(deadline: datetime | None, now: datetime) -> str:
+    """Real time remaining, e.g. "còn khoảng 2 giờ" or "còn khoảng 28 phút"."""
+    if not deadline: return "sắp đến hạn"
+    minutes = int((_as_utc(deadline) - now).total_seconds() // 60)
+    if minutes <= 0: return "đã đến hạn"
+    if minutes < 60: return f"còn khoảng {minutes} phút"
+    hours = round(minutes / 60)
+    return f"còn khoảng {hours} giờ" if hours < 48 else f"còn khoảng {round(hours / 24)} ngày"
+
+
 def _queue_task_message(db: Session, task: Task, now: datetime, *, reminder_key: str | None = None, auto_send: bool = False, schedule_index: int | None = None):
     details = dict(task.details or {})
     group_ids = details.get("group_ids") or ([task.group_id] if task.group_id else [])
@@ -170,13 +191,13 @@ def _queue_task_message(db: Session, task: Task, now: datetime, *, reminder_key:
     if not group_ids: return 0
     shop = db.get(Shop, task.shop_id) if task.shop_id else None
     context = dict(details); context.update({"task_title": task.title, "shop_name": shop.name if shop else "shop"})
+    deadline_text = _local_deadline(task.deadline)
     if reminder_key == "overdue":
-        content = f"Chào shop, nhiệm vụ '{task.title}' đã quá hạn. Hạn xử lý: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}. Shop vui lòng cập nhật tiến độ sớm giúp mình nhé."
+        content = f"Chào shop, nhiệm vụ '{task.title}' đã quá hạn. Hạn xử lý: {deadline_text}. Shop vui lòng cập nhật tiến độ sớm giúp mình nhé."
     elif reminder_key == "repeat":
-        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Hạn xử lý: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}. Shop vui lòng cập nhật tiến độ giúp mình nhé."
+        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Hạn xử lý: {deadline_text}. Shop vui lòng cập nhật tiến độ giúp mình nhé."
     elif reminder_key:
-        label = "còn khoảng 2 giờ" if reminder_key.endswith("second") else "sắp đến hạn"
-        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Nhiệm vụ {label} (hạn: {task.deadline.astimezone().strftime('%d/%m/%Y %H:%M') if task.deadline else '—'}). Shop vui lòng cập nhật tiến độ giúp mình nhé."
+        content = f"Chào shop, bên mình nhắc lại nhiệm vụ: {task.title}. Nhiệm vụ {_time_left(task.deadline, now)} (hạn: {deadline_text}). Shop vui lòng cập nhật tiến độ giúp mình nhé."
     else:
         definition = get_task_type(task.task_type)
         content = definition.build_shop_message(context) if definition.build_shop_message else f"Chào shop, bên mình cần hỗ trợ xử lý nhiệm vụ: {task.title}. {task.description}".strip()

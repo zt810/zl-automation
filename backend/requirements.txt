@@ -12,3 +12,4 @@ openpyxl==3.1.5
 defusedxml==0.7.1
 pydantic_settings
 anthropic==2.18.0
+tzdata==2026.6
